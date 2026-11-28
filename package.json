@@ -6,7 +6,7 @@
   "scripts": {
     "build:contracts": "forge build",
     "test:contracts": "forge test -vv",
-    "deploy:arc": "forge script script/Deploy.s.sol:DeployEchoPay --rpc-url ${ARC_RPC_URL:-https://rpc.testnet.arc.network} --account ${DEPLOYER_ACCOUNT:-arc-deployer} --broadcast",
+    "deploy:arc": "forge script script/Deploy.s.sol:DeployEchoPay --rpc-url ${ARC_RPC_URL:-https://rpc.testnet.arc.io} --account ${DEPLOYER_ACCOUNT:-arc-deployer} --broadcast",
     "dev": "npm run dev --prefix frontend",
     "build": "npm run build --prefix frontend",
     "lint": "npm run lint --prefix frontend",

@@ -55,7 +55,7 @@ Open ──(paid in full)──► Funded ──(majority payer approves, or rev
 |-----------|--------|
 | Network | Arc Testnet |
 | Chain ID | `5042002` |
-| RPC | `https://rpc.testnet.arc.network` |
+| RPC | `https://rpc.testnet.arc.io` |
 | Currency | USDC (native, **18 decimals**) |
 | Explorer | https://testnet.arcscan.app |
 | Faucet | https://faucet.circle.com |
@@ -151,7 +151,7 @@ forge test -vv
 cast wallet import arc-deployer --interactive
 
 forge script script/Deploy.s.sol:DeployEchoPay \
-  --rpc-url https://rpc.testnet.arc.network \
+  --rpc-url https://rpc.testnet.arc.io \
   --account arc-deployer \
   --broadcast
 ```
@@ -181,7 +181,7 @@ Open http://localhost:3000
 
 ```env
 NEXT_PUBLIC_ECHOPAY_ADDRESS=0x...
-NEXT_PUBLIC_ARC_RPC_URL=https://rpc.testnet.arc.network
+NEXT_PUBLIC_ARC_RPC_URL=https://rpc.testnet.arc.io
 ```
 
 ---

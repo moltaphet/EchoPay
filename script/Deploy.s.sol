@@ -11,7 +11,7 @@ import { EchoPay } from "../src/EchoPay.sol";
  * Usage:
  *   cast wallet import arc-deployer --interactive   # once
  *   forge script script/Deploy.s.sol:DeployEchoPay \
- *     --rpc-url https://rpc.testnet.arc.network --account arc-deployer --broadcast
+ *     --rpc-url https://rpc.testnet.arc.io --account arc-deployer --broadcast
  */
 contract DeployEchoPay is Script {
     function run() external returns (EchoPay echo) {
