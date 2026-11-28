@@ -50,8 +50,8 @@ const features = [
   },
   {
     icon: Flag,
-    title: "Dispute system",
-    body: "Flag issues to freeze payments; creators resolve and reopen when ready.",
+    title: "Escrow & disputes",
+    body: "Payments are held until the work is accepted. A neutral arbiter settles disputes.",
   },
   {
     icon: BarChart3,
@@ -112,7 +112,7 @@ const howSteps = [
   {
     n: "04",
     title: "Get paid on Arc",
-    desc: "Funds route to split recipients automatically. Track everything in your dashboard.",
+    desc: "Escrow releases to your split recipients after review. Withdraw from your dashboard.",
   },
 ];
 
@@ -319,8 +319,8 @@ export default function LandingPage() {
                 From draft to paid in four steps
               </h2>
               <p className="mt-3 text-sm leading-relaxed text-slate-400 sm:text-[0.9375rem]">
-                No middleware accounts. No custodial balance. You and your client
-                settle directly on Arc.
+                No middleware accounts. Escrow lives in a public contract, not with a
+                company — you and your client settle directly on Arc.
               </p>
             </div>
 

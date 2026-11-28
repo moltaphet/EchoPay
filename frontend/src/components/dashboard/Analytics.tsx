@@ -24,34 +24,35 @@ export function Analytics({
 
   const cards = [
     {
-      label: "Total received",
-      value: `${formatUsdc(stats.totalReceived)} USDC`,
+      label: "Released",
+      value: `${formatUsdc(stats.totalReleased)} USDC`,
       hint: `of ${formatUsdc(stats.totalInvoiced)} invoiced`,
       accent: true,
     },
     {
+      label: "In escrow",
+      value: `${formatUsdc(stats.inEscrow)} USDC`,
+      hint: `${stats.fundedCount.toString()} paid in full, awaiting release`,
+    },
+    {
       label: "Invoices",
       value: stats.invoiceCount.toString(),
-      hint: `${stats.fullyPaidCount.toString()} settled`,
+      hint: `${stats.openCount.toString()} awaiting payment`,
     },
     {
-      label: "Open / partial",
-      value: `${stats.openCount.toString()} / ${stats.partialCount.toString()}`,
-      hint: "awaiting payment",
-    },
-    {
-      label: "Disputed / expired",
-      value: `${stats.disputedCount.toString()} / ${stats.expiredCount.toString()}`,
-      hint: "needs attention",
+      label: "Refunded",
+      value: `${formatUsdc(stats.totalRefunded)} USDC`,
+      hint: `${stats.disputedCount.toString()} disputed · ${stats.expiredCount.toString()} expired`,
     },
   ];
 
   const bars = [
-    { label: "Paid", value: Number(stats.fullyPaidCount), color: "bg-echo-success" },
+    { label: "Released", value: Number(stats.releasedCount), color: "bg-echo-success" },
+    { label: "In escrow", value: Number(stats.fundedCount), color: "bg-echo-warn" },
     { label: "Open", value: Number(stats.openCount), color: "bg-echo-cyan" },
-    { label: "Partial", value: Number(stats.partialCount), color: "bg-echo-warn" },
     { label: "Disputed", value: Number(stats.disputedCount), color: "bg-red-400" },
-    { label: "Expired", value: Number(stats.expiredCount), color: "bg-white/30" },
+    { label: "Refunded", value: Number(stats.refundedCount), color: "bg-white/40" },
+    { label: "Expired", value: Number(stats.expiredCount), color: "bg-white/20" },
   ];
   const max = Math.max(1, ...bars.map((b) => b.value));
 
@@ -61,9 +62,7 @@ export function Analytics({
         {cards.map((c) => (
           <Card key={c.label} className={c.accent ? "border-echo-cyan/25" : undefined}>
             <CardContent className="p-5">
-              <p className="text-xs uppercase tracking-wider text-muted-foreground">
-                {c.label}
-              </p>
+              <p className="text-xs uppercase tracking-wider text-muted-foreground">{c.label}</p>
               <p
                 className={`mt-2 font-display text-xl font-semibold ${
                   c.accent ? "text-echo-cyan" : "text-foreground"
@@ -91,9 +90,7 @@ export function Analytics({
                   style={{ width: `${(b.value / max) * 100}%` }}
                 />
               </div>
-              <span className="text-right tabular-nums text-muted-foreground">
-                {b.value}
-              </span>
+              <span className="text-right tabular-nums text-muted-foreground">{b.value}</span>
             </div>
           ))}
         </CardContent>
