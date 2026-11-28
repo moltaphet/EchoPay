@@ -19,12 +19,12 @@ import {
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { ConnectWallet } from "@/components/wallet/ConnectWallet";
-import { useCreateInvoice, useContractReady } from "@/hooks/use-echo-contract";
+import { useCreateInvoice, useContractReady, actionError } from "@/hooks/use-echo-contract";
 import { parseUsdcInput, formatUsdc } from "@/lib/format";
 import { truncateAddress, copyToClipboard, cn } from "@/lib/utils";
 import { echoPayAbi } from "@/lib/contracts/abi";
 import { EXPLORER_TX, isContractConfigured } from "@/lib/contracts/config";
-import { bpsToPercent } from "@/lib/contracts/types";
+import { bpsToPercent, ZERO_ADDRESS } from "@/lib/contracts/types";
 
 type SplitRow = { account: string; percent: string };
 
@@ -43,6 +43,8 @@ export default function CreatePage() {
     { account: "", percent: "100" },
   ]);
   const [useSelfPrimary, setUseSelfPrimary] = useState(true);
+  const [arbiter, setArbiter] = useState("");
+  const [reviewDays, setReviewDays] = useState("3");
 
   useEffect(() => {
     if (useSelfPrimary && address) {
@@ -55,7 +57,8 @@ export default function CreatePage() {
   }, [useSelfPrimary, address]);
 
   const amountWei = useMemo(() => parseUsdcInput(amount), [amount]);
-  const descLen = description.trim().length;
+  // The contract limits bytes, not characters (Persian/emoji take 2–4 bytes each).
+  const descLen = new TextEncoder().encode(description.trim()).length;
 
   const deadlineTs = useMemo(() => {
     if (!deadlineLocal) return 0n;
@@ -76,8 +79,31 @@ export default function CreatePage() {
       };
     });
     const totalBps = rows.reduce((a, r) => a + r.bps, 0);
-    return { rows, totalBps, ok: totalBps === 10_000 && rows.every((r) => r.validAddr && r.validBps) };
+    const lowered = rows.map((r) => r.account.toLowerCase());
+    const duplicate = lowered.some((a, i) => a && lowered.indexOf(a) !== i);
+    return {
+      rows,
+      totalBps,
+      duplicate,
+      ok: totalBps === 10_000 && !duplicate && rows.every((r) => r.validAddr && r.validBps),
+    };
   }, [splits]);
+
+  const arbiterTrim = arbiter.trim();
+  const arbiterError = useMemo(() => {
+    if (!arbiterTrim) return null;
+    if (!isAddress(arbiterTrim)) return "Enter a valid address";
+    const a = arbiterTrim.toLowerCase();
+    if (address && a === address.toLowerCase()) return "You can't arbitrate your own invoice";
+    if (parsedSplits.rows.some((r) => r.account.toLowerCase() === a))
+      return "The arbiter can't also be a recipient";
+    return null;
+  }, [arbiterTrim, address, parsedSplits.rows]);
+
+  const reviewNum = Number(reviewDays);
+  const reviewOk =
+    reviewDays.trim() !== "" && Number.isFinite(reviewNum) && reviewNum >= 0 && reviewNum <= 90;
+  const reviewSeconds = reviewOk ? BigInt(Math.round(reviewNum * 86_400)) : 0n;
 
   const intervalNum = Number(intervalDays);
   const intervalOk = !recurring || (Number.isInteger(intervalNum) && intervalNum >= 1 && intervalNum <= 365);
@@ -93,6 +119,8 @@ export default function CreatePage() {
     deadlineTs !== null &&
     parsedSplits.ok &&
     intervalOk &&
+    reviewOk &&
+    !arbiterError &&
     !isPending;
 
   const onSubmit = async (e: React.FormEvent) => {
@@ -108,13 +136,15 @@ export default function CreatePage() {
           account: r.account,
           bps: r.bps,
         })),
+        arbiter: (arbiterTrim || ZERO_ADDRESS) as `0x${string}`,
+        reviewPeriod: reviewSeconds,
         recurring,
         intervalDays: recurring ? intervalNum : 0,
       });
       toast.success("Invoice confirmed on Arc");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Transaction failed";
-      if (!/user rejected|denied/i.test(msg)) toast.error(msg.slice(0, 160));
+      const msg = actionError(err);
+      if (msg) toast.error(msg);
     }
   };
 
@@ -231,6 +261,9 @@ export default function CreatePage() {
                       {parsedSplits.totalBps / 100}% / 100%
                     </span>
                   </div>
+                  {parsedSplits.duplicate && (
+                    <p className="text-xs text-red-400">Each recipient can appear only once</p>
+                  )}
                 </div>
 
                 <div className="space-y-2">
@@ -262,7 +295,7 @@ export default function CreatePage() {
                         descLen > 280 ? "text-red-400" : "text-muted-foreground",
                       )}
                     >
-                      {descLen}/280
+                      {descLen}/280 bytes
                     </span>
                   </div>
                   <Textarea
@@ -287,6 +320,51 @@ export default function CreatePage() {
                   )}
                 </div>
 
+                <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4 space-y-4">
+                  <div>
+                    <p className="text-sm font-medium">Escrow protection</p>
+                    <p className="text-xs text-muted-foreground">
+                      Payments are held by the contract and released to recipients after the
+                      review period, or earlier if a majority payer approves.
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="review">Review period (days)</Label>
+                    <Input
+                      id="review"
+                      inputMode="decimal"
+                      value={reviewDays}
+                      onChange={(e) => setReviewDays(e.target.value)}
+                      placeholder="3"
+                    />
+                    {!reviewOk ? (
+                      <p className="text-xs text-red-400">Use 0–90 days</p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        Time payers have to dispute after paying in full. 0 = release right away.
+                      </p>
+                    )}
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="arbiter">Arbiter address (optional)</Label>
+                    <Input
+                      id="arbiter"
+                      placeholder="0x… neutral third party"
+                      value={arbiter}
+                      onChange={(e) => setArbiter(e.target.value)}
+                      className="font-mono text-xs"
+                    />
+                    {arbiterError ? (
+                      <p className="text-xs text-red-400">{arbiterError}</p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        Rules on disputes and decides how escrow is split. Without one, payers
+                        can&apos;t dispute — only you can refund.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
                 <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4 space-y-3">
                   <label className="flex items-center gap-3 cursor-pointer">
                     <input
@@ -298,7 +376,7 @@ export default function CreatePage() {
                     <div>
                       <p className="text-sm font-medium">Recurring invoice</p>
                       <p className="text-xs text-muted-foreground">
-                        After full payment, renew after the interval for the next period.
+                        After funds are released, renew after the interval for the next period.
                       </p>
                     </div>
                   </label>
@@ -399,6 +477,14 @@ export default function CreatePage() {
                       ? new Date(deadlineLocal).toLocaleString()
                       : "None"
                   }
+                />
+                <Row
+                  label="Review period"
+                  value={reviewOk ? (reviewNum === 0 ? "None — instant release" : `${reviewDays} days`) : "—"}
+                />
+                <Row
+                  label="Arbiter"
+                  value={arbiterTrim && !arbiterError ? truncateAddress(arbiterTrim, 4) : "None"}
                 />
                 <Row
                   label="Recurring"

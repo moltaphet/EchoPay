@@ -12,9 +12,15 @@ import {
   Flag,
   RefreshCw,
   ShieldCheck,
+  Lock,
+  Undo2,
+  Wallet,
+  Scale,
+  Clock,
 } from "lucide-react";
 import { useAccount } from "wagmi";
 import { toast } from "sonner";
+import { formatUnits } from "viem";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -30,39 +36,32 @@ import { ConnectWallet } from "@/components/wallet/ConnectWallet";
 import {
   useInvoice,
   useSplits,
-  useDisputeReason,
-  usePayInvoice,
-  useRaiseDispute,
-  useResolveDispute,
-  useRenewInvoice,
-  useCancelRecurring,
+  useDispute,
+  useInvoiceAccount,
+  usePendingWithdrawal,
+  useEchoActions,
   useContractReady,
-  useInvoiceGuards,
+  actionError,
+  type EchoAction,
 } from "@/hooks/use-echo-contract";
-import { formatUnits } from "viem";
-import {
-  formatUsdc,
-  formatTimestamp,
-  parseUsdcInput,
-  USDC_DECIMALS,
-} from "@/lib/format";
+import { formatUsdc, formatTimestamp, parseUsdcInput, USDC_DECIMALS } from "@/lib/format";
 import {
   getInvoiceStatus,
   remainingOf,
   bpsToPercent,
+  hasArbiter,
+  isActive,
+  reviewEndsAt,
+  formatDuration,
 } from "@/lib/contracts/types";
 import { truncateAddress, copyToClipboard } from "@/lib/utils";
-import {
-  EXPLORER_TX,
-  EXPLORER_ADDRESS,
-  isContractConfigured,
-} from "@/lib/contracts/config";
+import { EXPLORER_TX, EXPLORER_ADDRESS, isContractConfigured } from "@/lib/contracts/config";
 
 export default function PayPage({ params }: { params: { id: string } }) {
   const idStr = params.id;
   const id = (() => {
     try {
-      return BigInt(idStr);
+      return /^\d+$/.test(idStr) ? BigInt(idStr) : undefined;
     } catch {
       return undefined;
     }
@@ -71,35 +70,24 @@ export default function PayPage({ params }: { params: { id: string } }) {
   const { address, isConnected } = useAccount();
   const { onArc } = useContractReady();
   const { invoice, isLoading, isError, refetch } = useInvoice(id);
-  const { splits, refetch: refetchSplits } = useSplits(id);
-  const { reason: disputeReason, refetch: refetchDispute } = useDisputeReason(id);
-  const guards = useInvoiceGuards(id, address);
-  const { payInvoice, isPending: paying, isSuccess: paidOk, hash: payHash } =
-    usePayInvoice();
-  const { raiseDispute, isPending: disputing } = useRaiseDispute();
-  const { resolveDispute, isPending: resolving } = useResolveDispute();
-  const { renewInvoice, isPending: renewing, isSuccess: renewed } = useRenewInvoice();
-  const { cancelRecurring, isPending: cancelling } = useCancelRecurring();
+  const { splits } = useSplits(id);
+  const dispute = useDispute(id);
+  const me = useInvoiceAccount(id, address);
+  const credit = usePendingWithdrawal();
+  const actions = useEchoActions();
 
   const [payAmount, setPayAmount] = useState("");
   const [disputeText, setDisputeText] = useState("");
   const [showDispute, setShowDispute] = useState(false);
+  const [refundPct, setRefundPct] = useState("50");
   const [pageUrl, setPageUrl] = useState("");
+  const [now, setNow] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
     setPageUrl(window.location.href);
+    const t = setInterval(() => setNow(Date.now() / 1000), 15_000);
+    return () => clearInterval(t);
   }, []);
-
-  useEffect(() => {
-    if (paidOk || renewed) {
-      toast.success(paidOk ? "Payment confirmed on Arc!" : "Renewal created");
-      void refetch();
-      void refetchSplits();
-      void refetchDispute();
-      guards.refetch();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paidOk, renewed, refetch, refetchSplits, refetchDispute]);
 
   // Prefill with the remaining balance only when that balance actually changes,
   // so a background refetch doesn't wipe a partial amount the user typed.
@@ -120,11 +108,9 @@ export default function PayPage({ params }: { params: { id: string } }) {
       />
     );
   }
-
   if (id === undefined) {
     return <EmptyState title="Invalid invoice" body="Invoice id must be a number." />;
   }
-
   if (isLoading) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-16">
@@ -133,7 +119,6 @@ export default function PayPage({ params }: { params: { id: string } }) {
       </div>
     );
   }
-
   if (isError || !invoice) {
     return (
       <EmptyState
@@ -143,48 +128,61 @@ export default function PayPage({ params }: { params: { id: string } }) {
     );
   }
 
-  const status = getInvoiceStatus(invoice);
+  const status = getInvoiceStatus(invoice, now);
   const remaining = remainingOf(invoice);
-  const isCreator = address?.toLowerCase() === invoice.creator.toLowerCase();
+  const inEscrow = isActive(status) ? invoice.amountPaid : 0n;
+  const lower = address?.toLowerCase();
+  const isCreator = lower === invoice.creator.toLowerCase();
+  const isArbiter = hasArbiter(invoice) && lower === invoice.arbiter.toLowerCase();
+  const isRaiser = !!dispute.raisedBy && lower === dispute.raisedBy.toLowerCase();
+  const isMajorityPayer = me.paidBy * 2n > invoice.amount;
+  const reviewEnd = reviewEndsAt(invoice);
+  const disputeStale = status === "disputed" && dispute.staleAt > 0n && now >= Number(dispute.staleAt);
+  const busy = (a: EchoAction) => actions.pending === a;
+  const anyBusy = actions.pending !== null;
+
   const canPay =
-    status !== "paid" &&
-    status !== "expired" &&
-    status !== "disputed" &&
+    (status === "pending" || status === "partial") &&
     isConnected &&
     onArc &&
     payWei !== null &&
     payWei > 0n &&
     payWei <= remaining;
 
-  // Ask the contract who may dispute (creator, or a payer with >= 10% paid).
-  // Falls back to the legacy rule if the deployed contract predates `canDispute`.
-  const canDispute =
-    isConnected &&
-    !invoice.fullyPaid &&
-    !invoice.disputed &&
-    (guards.canDispute ??
-      (isCreator ||
-        (invoice.lastPayer !== "0x0000000000000000000000000000000000000000" &&
-          address?.toLowerCase() === invoice.lastPayer.toLowerCase())));
-
-  const alreadyRenewed = guards.renewedTo !== undefined && guards.renewedTo > 0n;
-
+  const canRelease =
+    isConnected && (status === "releasable" || (status === "in_review" && isMajorityPayer));
+  const canCreatorRefund =
+    isCreator && (isActive(status) || status === "expired") && status !== "pending";
+  const canExpiredRefund = isConnected && !isCreator && status === "expired";
   const canRenew =
     isCreator &&
     invoice.recurring &&
-    invoice.fullyPaid &&
-    !invoice.cancelled &&
-    !alreadyRenewed &&
-    Number(invoice.nextRenewalAt) > 0 &&
-    Date.now() / 1000 >= Number(invoice.nextRenewalAt);
+    !invoice.recurringCancelled &&
+    status === "released" &&
+    me.renewedTo === 0n &&
+    invoice.nextRenewalAt > 0n &&
+    now >= Number(invoice.nextRenewalAt);
+  const canStopRecurring =
+    isCreator && invoice.recurring && !invoice.recurringCancelled && me.renewedTo === 0n;
 
-  const onPay = async () => {
-    if (payWei === null) return;
+  const refreshAll = () => {
+    void refetch();
+    void dispute.refetch();
+    void credit.refetch();
+    me.refetch();
+  };
+
+  /** Run an action, toast the outcome, and refresh every read. */
+  const act = async (fn: () => Promise<unknown>, success: string) => {
     try {
-      await payInvoice(invoice.id, payWei);
+      await fn();
+      toast.success(success);
+      refreshAll();
+      return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Payment failed";
-      if (!/user rejected|denied/i.test(msg)) toast.error(msg.slice(0, 160));
+      const msg = actionError(err);
+      if (msg) toast.error(msg);
+      return false;
     }
   };
 
@@ -213,126 +211,57 @@ export default function PayPage({ params }: { params: { id: string } }) {
                   every {invoice.intervalDays}d
                 </Badge>
               )}
+              {hasArbiter(invoice) && (
+                <Badge variant="secondary" className="gap-1">
+                  <Scale className="size-3" />
+                  arbitrated
+                </Badge>
+              )}
             </div>
             <CardTitle className="text-2xl leading-snug">{invoice.description}</CardTitle>
           </CardHeader>
+
           <CardContent className="relative space-y-6">
+            {/* Amounts */}
             <div className="rounded-2xl border border-white/5 bg-black/25 p-5">
               <div className="flex flex-wrap items-end justify-between gap-3">
                 <div>
-                  <p className="text-xs uppercase tracking-wider text-muted-foreground">
-                    Total
-                  </p>
+                  <p className="text-xs uppercase tracking-wider text-muted-foreground">Total</p>
                   <p className="mt-1 font-display text-3xl font-semibold text-echo-cyan">
                     {formatUsdc(invoice.amount)}
-                    <span className="ml-2 text-base font-normal text-muted-foreground">
-                      USDC
-                    </span>
+                    <span className="ml-2 text-base font-normal text-muted-foreground">USDC</span>
                   </p>
                 </div>
-                <div className="text-right text-sm">
+                <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-right text-sm">
                   <p className="text-muted-foreground">Paid</p>
-                  <p className="font-medium">{formatUsdc(invoice.amountPaid)} USDC</p>
-                  <p className="text-muted-foreground mt-1">Remaining</p>
-                  <p className="font-medium text-echo-warn">
-                    {formatUsdc(remaining)} USDC
+                  <p className="font-medium">{formatUsdc(invoice.amountPaid)}</p>
+                  <p className="text-muted-foreground">Remaining</p>
+                  <p className="font-medium text-echo-warn">{formatUsdc(remaining)}</p>
+                  <p className="inline-flex items-center justify-end gap-1 text-muted-foreground">
+                    <Lock className="size-3" /> In escrow
                   </p>
+                  <p className="font-medium">{formatUsdc(inEscrow)}</p>
                 </div>
               </div>
-              <ProgressBar
-                paid={invoice.amountPaid}
-                total={invoice.amount}
-                className="mt-4"
-              />
-            </div>
-
-            {splits.length > 0 && (
-              <div className="space-y-2">
-                <p className="text-xs uppercase tracking-wider text-muted-foreground">
-                  Split recipients
+              <ProgressBar paid={invoice.amountPaid} total={invoice.amount} className="mt-4" />
+              {me.paidBy > 0n && (
+                <p className="mt-3 text-xs text-muted-foreground">
+                  You paid {formatUsdc(me.paidBy)} USDC toward this invoice.
                 </p>
-                <div className="rounded-xl border border-white/5 divide-y divide-white/5">
-                  {splits.map((s, i) => (
-                    <div
-                      key={i}
-                      className="flex items-center justify-between gap-3 px-3 py-2.5 text-sm"
-                    >
-                      <a
-                        href={EXPLORER_ADDRESS(s.account)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-mono text-xs hover:text-echo-cyan"
-                      >
-                        {truncateAddress(s.account, 5)}
-                      </a>
-                      <span className="text-echo-cyan tabular-nums">
-                        {bpsToPercent(Number(s.bps))}%
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-3 text-sm">
-              <Detail
-                label="Creator"
-                value={truncateAddress(invoice.creator, 6)}
-                href={EXPLORER_ADDRESS(invoice.creator)}
-              />
-              <Detail label="Created" value={formatTimestamp(invoice.createdAt)} />
-              <Detail
-                label="Deadline"
-                value={
-                  invoice.deadline > 0n
-                    ? formatTimestamp(invoice.deadline)
-                    : "No deadline"
-                }
-              />
-              {invoice.lastPayer !== "0x0000000000000000000000000000000000000000" && (
-                <Detail
-                  label="Last payer"
-                  value={truncateAddress(invoice.lastPayer, 6)}
-                  href={EXPLORER_ADDRESS(invoice.lastPayer)}
-                />
-              )}
-              {invoice.fullyPaid && (
-                <Detail label="Settled at" value={formatTimestamp(invoice.paidAt)} />
-              )}
-              {invoice.recurring && invoice.nextRenewalAt > 0n && !invoice.cancelled && !alreadyRenewed && (
-                <Detail
-                  label="Renew after"
-                  value={formatTimestamp(invoice.nextRenewalAt)}
-                />
               )}
             </div>
 
-            {status === "paid" && (
-              <Alert
-                icon={CheckCircle2}
-                tone="success"
-                title="Settled on Arc"
-                body="Full amount distributed to split recipients."
-              />
-            )}
-            {status === "expired" && (
-              <Alert
-                icon={AlertCircle}
-                tone="danger"
-                title="Invoice expired"
-                body="The deadline has passed. Further payments are blocked."
-              />
-            )}
-            {status === "disputed" && (
-              <Alert
-                icon={Flag}
-                tone="danger"
-                title="Disputed"
-                body={disputeReason || "This invoice is under dispute."}
-              />
-            )}
+            <StatusAlert
+              status={status}
+              reviewEnd={reviewEnd}
+              now={now}
+              disputeReason={dispute.reason}
+              disputeStaleAt={Number(dispute.staleAt)}
+              hasArbiter={hasArbiter(invoice)}
+            />
 
-            {status !== "paid" && status !== "expired" && status !== "disputed" && (
+            {/* Pay */}
+            {(status === "pending" || status === "partial") && (
               <div className="space-y-3">
                 {!isConnected ? (
                   <div className="space-y-3 text-center">
@@ -356,9 +285,7 @@ export default function PayPage({ params }: { params: { id: string } }) {
                         <Button
                           type="button"
                           variant="secondary"
-                          onClick={() =>
-                            setPayAmount(formatUnits(remaining, USDC_DECIMALS))
-                          }
+                          onClick={() => setPayAmount(formatUnits(remaining, USDC_DECIMALS))}
                         >
                           Max
                         </Button>
@@ -368,14 +295,20 @@ export default function PayPage({ params }: { params: { id: string } }) {
                           Exceeds remaining ({formatUsdc(remaining)} USDC)
                         </p>
                       )}
+                      <p className="text-xs text-muted-foreground">
+                        Your payment is held in escrow, not sent to the recipients yet.
+                      </p>
                     </div>
                     <Button
                       size="lg"
                       className="w-full"
-                      disabled={!canPay || paying}
-                      onClick={onPay}
+                      disabled={!canPay || anyBusy}
+                      onClick={() =>
+                        payWei !== null &&
+                        act(() => actions.pay(invoice.id, payWei), "Payment confirmed — held in escrow")
+                      }
                     >
-                      {paying ? (
+                      {busy("pay") ? (
                         <>
                           <Loader2 className="animate-spin" />
                           Paying…
@@ -389,7 +322,170 @@ export default function PayPage({ params }: { params: { id: string } }) {
               </div>
             )}
 
-            {/* Creator / dispute actions */}
+            {/* Primary escrow actions */}
+            {(canRelease || me.claimableRefund > 0n || credit.amount > 0n || canExpiredRefund || disputeStale) && (
+              <div className="grid gap-2 sm:grid-cols-2">
+                {canRelease && (
+                  <ActionButton
+                    icon={CheckCircle2}
+                    busy={busy("release")}
+                    disabled={anyBusy}
+                    onClick={() => act(() => actions.release(invoice.id), "Funds released to recipients")}
+                  >
+                    {status === "in_review" ? "Approve & release" : "Release funds"}
+                  </ActionButton>
+                )}
+                {me.claimableRefund > 0n && (
+                  <ActionButton
+                    icon={Undo2}
+                    busy={busy("claimRefund")}
+                    disabled={anyBusy}
+                    onClick={() => act(() => actions.claimRefund(invoice.id), "Refund sent to your wallet")}
+                  >
+                    Claim {formatUsdc(me.claimableRefund)} USDC refund
+                  </ActionButton>
+                )}
+                {credit.amount > 0n && (
+                  <ActionButton
+                    icon={Wallet}
+                    busy={busy("withdraw")}
+                    disabled={anyBusy}
+                    onClick={() => act(() => actions.withdraw(), "Withdrawn to your wallet")}
+                  >
+                    Withdraw {formatUsdc(credit.amount)} USDC
+                  </ActionButton>
+                )}
+                {canExpiredRefund && (
+                  <ActionButton
+                    icon={Undo2}
+                    variant="secondary"
+                    busy={busy("refund")}
+                    disabled={anyBusy}
+                    onClick={() => act(() => actions.refund(invoice.id), "Payers can now claim refunds")}
+                  >
+                    Refund payers (expired)
+                  </ActionButton>
+                )}
+                {disputeStale && (
+                  <ActionButton
+                    icon={Undo2}
+                    variant="secondary"
+                    busy={busy("refundStaleDispute")}
+                    disabled={anyBusy}
+                    onClick={() =>
+                      act(() => actions.refundStaleDispute(invoice.id), "Payers can now claim refunds")
+                    }
+                  >
+                    Refund payers (arbiter timed out)
+                  </ActionButton>
+                )}
+              </div>
+            )}
+
+            {/* Arbiter ruling */}
+            {isArbiter && status === "disputed" && (
+              <div className="space-y-3 rounded-xl border border-echo-cyan/20 bg-echo-cyan/5 p-4">
+                <p className="flex items-center gap-2 text-sm font-medium">
+                  <Scale className="size-4" /> Your ruling as arbiter
+                </p>
+                <div className="flex items-center gap-3">
+                  <Label htmlFor="refundPct" className="shrink-0 text-xs text-muted-foreground">
+                    Refund to payers
+                  </Label>
+                  <Input
+                    id="refundPct"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={refundPct}
+                    onChange={(e) => setRefundPct(e.target.value)}
+                    className="w-24 font-mono"
+                  />
+                  <span className="text-sm text-muted-foreground">%</span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {formatUsdc((inEscrow * BigInt(pctToBps(refundPct))) / 10_000n)} USDC back to payers,{" "}
+                  {formatUsdc(inEscrow - (inEscrow * BigInt(pctToBps(refundPct))) / 10_000n)} USDC to
+                  recipients.
+                </p>
+                <Button
+                  size="sm"
+                  disabled={anyBusy || pctToBps(refundPct) < 0}
+                  onClick={() =>
+                    act(
+                      () => actions.resolveDispute(invoice.id, pctToBps(refundPct)),
+                      "Ruling recorded",
+                    )
+                  }
+                >
+                  {busy("resolveDispute") ? <Loader2 className="animate-spin" /> : <ShieldCheck className="size-3.5" />}
+                  Submit ruling
+                </Button>
+              </div>
+            )}
+
+            {/* Details */}
+            {splits.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-xs uppercase tracking-wider text-muted-foreground">
+                  Split recipients
+                </p>
+                <div className="rounded-xl border border-white/5 divide-y divide-white/5">
+                  {splits.map((s, i) => (
+                    <div key={i} className="flex items-center justify-between gap-3 px-3 py-2.5 text-sm">
+                      <a
+                        href={EXPLORER_ADDRESS(s.account)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-xs hover:text-echo-cyan"
+                      >
+                        {truncateAddress(s.account, 5)}
+                      </a>
+                      <span className="text-echo-cyan tabular-nums">{bpsToPercent(Number(s.bps))}%</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-3 text-sm">
+              <Detail
+                label="Creator"
+                value={truncateAddress(invoice.creator, 6)}
+                href={EXPLORER_ADDRESS(invoice.creator)}
+              />
+              <Detail
+                label="Arbiter"
+                value={hasArbiter(invoice) ? truncateAddress(invoice.arbiter, 6) : "None (no disputes)"}
+                href={hasArbiter(invoice) ? EXPLORER_ADDRESS(invoice.arbiter) : undefined}
+              />
+              <Detail label="Review period" value={formatDuration(Number(invoice.reviewPeriod))} />
+              <Detail label="Created" value={formatTimestamp(invoice.createdAt)} />
+              <Detail
+                label="Deadline"
+                value={invoice.deadline > 0n ? formatTimestamp(invoice.deadline) : "No deadline"}
+              />
+              {invoice.fundedAt > 0n && (
+                <Detail label="Fully paid" value={formatTimestamp(invoice.fundedAt)} />
+              )}
+              {invoice.closedAt > 0n && <Detail label="Closed" value={formatTimestamp(invoice.closedAt)} />}
+              {invoice.recurring && invoice.nextRenewalAt > 0n && me.renewedTo === 0n && (
+                <Detail label="Renew after" value={formatTimestamp(invoice.nextRenewalAt)} />
+              )}
+            </div>
+
+            {me.renewedTo > 0n && (
+              <Link
+                href={`/pay/${me.renewedTo.toString()}`}
+                className="inline-flex items-center gap-1.5 text-sm text-echo-cyan hover:underline"
+              >
+                <RefreshCw className="size-3.5" />
+                Next period: invoice #{me.renewedTo.toString()}
+              </Link>
+            )}
+
+            {/* Secondary actions */}
             <Separator />
             <div className="flex flex-wrap gap-2">
               <Button
@@ -403,82 +499,79 @@ export default function PayPage({ params }: { params: { id: string } }) {
                 <Copy className="size-3.5" />
                 Copy link
               </Button>
-              {payHash && (
+              {actions.hash && (
                 <Button variant="secondary" size="sm" asChild>
-                  <a href={EXPLORER_TX(payHash)} target="_blank" rel="noopener noreferrer">
+                  <a href={EXPLORER_TX(actions.hash)} target="_blank" rel="noopener noreferrer">
                     <ExternalLink className="size-3.5" />
-                    Tx
+                    Last tx
                   </a>
                 </Button>
               )}
-              {canDispute && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setShowDispute((v) => !v)}
-                >
+              {me.canDispute && (
+                <Button variant="outline" size="sm" onClick={() => setShowDispute((v) => !v)}>
                   <Flag className="size-3.5" />
                   Dispute
                 </Button>
               )}
-              {isCreator && invoice.disputed && (
+              {isRaiser && status === "disputed" && (
                 <Button
-                  variant="secondary"
+                  variant="outline"
                   size="sm"
-                  disabled={resolving}
-                  onClick={async () => {
-                    try {
-                      await resolveDispute(invoice.id);
-                      toast.success("Dispute resolved");
-                      void refetch();
-                      void refetchDispute();
-                      guards.refetch();
-                    } catch (e) {
-                      toast.error(e instanceof Error ? e.message.slice(0, 120) : "Failed");
-                    }
+                  disabled={anyBusy}
+                  onClick={() => act(() => actions.withdrawDispute(invoice.id), "Dispute withdrawn")}
+                >
+                  {busy("withdrawDispute") ? <Loader2 className="animate-spin" /> : <Flag className="size-3.5" />}
+                  Withdraw dispute
+                </Button>
+              )}
+              {canCreatorRefund && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={anyBusy}
+                  onClick={() => {
+                    if (!window.confirm("Refund everything in escrow to the payers? This closes the invoice."))
+                      return;
+                    void act(() => actions.refund(invoice.id), "Invoice refunded");
                   }}
                 >
-                  {resolving ? <Loader2 className="animate-spin" /> : <ShieldCheck className="size-3.5" />}
-                  Resolve dispute
+                  {busy("refund") ? <Loader2 className="animate-spin" /> : <Undo2 className="size-3.5" />}
+                  Refund payers
+                </Button>
+              )}
+              {isCreator && status === "pending" && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={anyBusy}
+                  onClick={() => act(() => actions.refund(invoice.id), "Invoice cancelled")}
+                >
+                  Cancel invoice
                 </Button>
               )}
               {canRenew && (
                 <Button
                   size="sm"
-                  disabled={renewing}
-                  onClick={async () => {
-                    try {
-                      await renewInvoice(invoice.id);
-                    } catch (e) {
-                      toast.error(e instanceof Error ? e.message.slice(0, 120) : "Failed");
-                    }
-                  }}
+                  disabled={anyBusy}
+                  onClick={() => act(() => actions.renew(invoice.id), "Next period created")}
                 >
-                  {renewing ? <Loader2 className="animate-spin" /> : <RefreshCw className="size-3.5" />}
+                  {busy("renew") ? <Loader2 className="animate-spin" /> : <RefreshCw className="size-3.5" />}
                   Renew period
                 </Button>
               )}
-              {isCreator && invoice.recurring && !invoice.cancelled && !alreadyRenewed && (
+              {canStopRecurring && (
                 <Button
                   variant="ghost"
                   size="sm"
-                  disabled={cancelling}
-                  onClick={async () => {
-                    try {
-                      await cancelRecurring(invoice.id);
-                      toast.success("Recurring cancelled");
-                      void refetch();
-                    } catch (e) {
-                      toast.error(e instanceof Error ? e.message.slice(0, 120) : "Failed");
-                    }
-                  }}
+                  disabled={anyBusy}
+                  onClick={() => act(() => actions.cancelRecurring(invoice.id), "Recurring stopped")}
                 >
-                  Cancel recurring
+                  Stop recurring
                 </Button>
               )}
             </div>
 
-            {showDispute && (
+            {showDispute && me.canDispute && (
               <div className="space-y-3 rounded-xl border border-red-500/20 bg-red-500/5 p-4">
                 <Label htmlFor="dispute">Dispute reason</Label>
                 <Textarea
@@ -488,24 +581,23 @@ export default function PayPage({ params }: { params: { id: string } }) {
                   placeholder="Describe the issue (max 200 chars)"
                   maxLength={200}
                 />
+                <p className="text-xs text-muted-foreground">
+                  The invoice freezes until the arbiter rules or you withdraw the dispute. If the
+                  arbiter doesn&apos;t rule within 30 days, payers can be refunded.
+                </p>
                 <Button
                   variant="destructive"
                   size="sm"
-                  disabled={disputing || disputeText.trim().length === 0}
+                  disabled={anyBusy || disputeText.trim().length === 0}
                   onClick={async () => {
-                    try {
-                      await raiseDispute(invoice.id, disputeText.trim());
-                      toast.success("Dispute raised");
-                      setShowDispute(false);
-                      void refetch();
-                      void refetchDispute();
-                      guards.refetch();
-                    } catch (e) {
-                      toast.error(e instanceof Error ? e.message.slice(0, 120) : "Failed");
-                    }
+                    const ok = await act(
+                      () => actions.raiseDispute(invoice.id, disputeText.trim()),
+                      "Dispute raised",
+                    );
+                    if (ok) setShowDispute(false);
                   }}
                 >
-                  {disputing ? <Loader2 className="animate-spin" /> : <Flag className="size-3.5" />}
+                  {busy("raiseDispute") ? <Loader2 className="animate-spin" /> : <Flag className="size-3.5" />}
                   Submit dispute
                 </Button>
               </div>
@@ -517,8 +609,8 @@ export default function PayPage({ params }: { params: { id: string } }) {
           {pageUrl && <PaymentQR url={pageUrl} />}
           <Card>
             <CardContent className="p-4 text-xs text-muted-foreground leading-relaxed">
-              Partial payments allowed. Funds route to split recipients on each
-              payment. Expired or disputed invoices reject new payments.
+              Payments are held in escrow. Recipients are paid when a majority payer approves or
+              the review period ends without a dispute.
             </CardContent>
           </Card>
         </div>
@@ -527,15 +619,125 @@ export default function PayPage({ params }: { params: { id: string } }) {
   );
 }
 
-function Detail({
-  label,
-  value,
-  href,
+/** "37.5" → 3750 bps; returns -1 for invalid input. */
+function pctToBps(pct: string): number {
+  const n = Number(pct);
+  if (!Number.isFinite(n) || n < 0 || n > 100) return -1;
+  return Math.round(n * 100);
+}
+
+function StatusAlert({
+  status,
+  reviewEnd,
+  now,
+  disputeReason,
+  disputeStaleAt,
+  hasArbiter,
 }: {
-  label: string;
-  value: string;
-  href?: string;
+  status: ReturnType<typeof getInvoiceStatus>;
+  reviewEnd: number;
+  now: number;
+  disputeReason: string;
+  disputeStaleAt: number;
+  hasArbiter: boolean;
 }) {
+  switch (status) {
+    case "in_review":
+      return (
+        <Alert
+          icon={Clock}
+          tone="info"
+          title="Paid in full — held in escrow"
+          body={`Releases to recipients in ${formatDuration(reviewEnd - now)} unless a payer ${
+            hasArbiter ? "disputes" : "is refunded by the creator"
+          }. A majority payer can approve and release now.`}
+        />
+      );
+    case "releasable":
+      return (
+        <Alert
+          icon={CheckCircle2}
+          tone="success"
+          title="Review period over"
+          body="No dispute was raised. Anyone can release the funds to the recipients."
+        />
+      );
+    case "disputed":
+      return (
+        <Alert
+          icon={Flag}
+          tone="danger"
+          title="Disputed — frozen"
+          body={`${disputeReason || "Under dispute."} The arbiter can rule until ${formatTimestamp(
+            disputeStaleAt,
+          )}; after that, anyone can refund the payers.`}
+        />
+      );
+    case "released":
+      return (
+        <Alert
+          icon={CheckCircle2}
+          tone="success"
+          title="Released"
+          body="Escrow credited to the recipients. Each recipient withdraws their share."
+        />
+      );
+    case "refunded":
+      return (
+        <Alert
+          icon={Undo2}
+          tone="info"
+          title="Refunded"
+          body="Escrow returned to the payers. Each payer claims their share."
+        />
+      );
+    case "resolved":
+      return (
+        <Alert
+          icon={Scale}
+          tone="info"
+          title="Resolved by arbiter"
+          body="The arbiter split the escrow. Payers claim refunds; recipients withdraw their share."
+        />
+      );
+    case "expired":
+      return (
+        <Alert
+          icon={AlertCircle}
+          tone="danger"
+          title="Expired"
+          body="The deadline passed before full payment. Payments are closed and payers can be refunded."
+        />
+      );
+    default:
+      return null;
+  }
+}
+
+function ActionButton({
+  icon: Icon,
+  busy,
+  disabled,
+  onClick,
+  variant,
+  children,
+}: {
+  icon: typeof CheckCircle2;
+  busy: boolean;
+  disabled: boolean;
+  onClick: () => void;
+  variant?: "secondary";
+  children: React.ReactNode;
+}) {
+  return (
+    <Button size="lg" variant={variant} className="w-full" disabled={disabled} onClick={onClick}>
+      {busy ? <Loader2 className="animate-spin" /> : <Icon className="size-4" />}
+      {children}
+    </Button>
+  );
+}
+
+function Detail({ label, value, href }: { label: string; value: string; href?: string }) {
   return (
     <div className="flex items-center justify-between gap-4">
       <span className="text-muted-foreground">{label}</span>
@@ -563,14 +765,16 @@ function Alert({
   body,
 }: {
   icon: typeof CheckCircle2;
-  tone: "success" | "danger";
+  tone: "success" | "danger" | "info";
   title: string;
   body: string;
 }) {
   const cls =
     tone === "success"
       ? "border-echo-success/25 bg-echo-success/10 text-echo-success"
-      : "border-red-500/25 bg-red-500/10 text-red-400";
+      : tone === "danger"
+        ? "border-red-500/25 bg-red-500/10 text-red-400"
+        : "border-echo-cyan/25 bg-echo-cyan/10 text-echo-cyan";
   return (
     <div className={`flex items-start gap-3 rounded-xl border p-4 text-sm ${cls}`}>
       <Icon className="mt-0.5 size-5 shrink-0" />

@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import {
   useAccount,
   useReadContract,
@@ -36,14 +37,20 @@ export function useEnsureArc() {
   return { ensureArc, isSwitching: isPending, onArc: chainId === ARC_CHAIN_ID };
 }
 
-export function useInvoice(id?: bigint) {
-  const enabled = isContractConfigured && id !== undefined && id > 0n;
+/* ------------------------------------------------------------------ */
+/*  Reads                                                              */
+/* ------------------------------------------------------------------ */
 
+function validId(id?: bigint): id is bigint {
+  return isContractConfigured && id !== undefined && id > 0n;
+}
+
+export function useInvoice(id?: bigint) {
   const query = useReadContract({
     ...echoPayConfig,
     functionName: "getInvoice",
-    args: id !== undefined ? [id] : undefined,
-    query: { enabled, retry: 1 },
+    args: validId(id) ? [id] : undefined,
+    query: { enabled: validId(id), retry: 1 },
   });
 
   return {
@@ -56,12 +63,11 @@ export function useInvoice(id?: bigint) {
 }
 
 export function useSplits(id?: bigint) {
-  const enabled = isContractConfigured && id !== undefined && id > 0n;
   const query = useReadContract({
     ...echoPayConfig,
     functionName: "getSplits",
-    args: id !== undefined ? [id] : undefined,
-    query: { enabled, retry: 1 },
+    args: validId(id) ? [id] : undefined,
+    query: { enabled: validId(id), retry: 1 },
   });
 
   return {
@@ -71,16 +77,79 @@ export function useSplits(id?: bigint) {
   };
 }
 
-export function useDisputeReason(id?: bigint) {
-  const enabled = isContractConfigured && id !== undefined && id > 0n;
+export function useDispute(id?: bigint) {
   const query = useReadContract({
     ...echoPayConfig,
-    functionName: "getDisputeReason",
-    args: id !== undefined ? [id] : undefined,
-    query: { enabled, retry: 1 },
+    functionName: "getDispute",
+    args: validId(id) ? [id] : undefined,
+    query: { enabled: validId(id), retry: 1 },
+  });
+
+  const data = query.data as readonly [Address, bigint, bigint, string] | undefined;
+  return {
+    raisedBy: data?.[0],
+    raisedAt: data?.[1] ?? 0n,
+    staleAt: data?.[2] ?? 0n,
+    reason: data?.[3] ?? "",
+    refetch: query.refetch,
+  };
+}
+
+/** Per-account view of an invoice: what you paid, can dispute, and can claim back. */
+export function useInvoiceAccount(id?: bigint, account?: Address) {
+  const enabled = validId(id) && !!account;
+  const args = enabled ? ([id, account] as const) : undefined;
+
+  const paid = useReadContract({
+    ...echoPayConfig,
+    functionName: "paidBy",
+    args,
+    query: { enabled },
+  });
+  const dispute = useReadContract({
+    ...echoPayConfig,
+    functionName: "canDispute",
+    args,
+    query: { enabled },
+  });
+  const refund = useReadContract({
+    ...echoPayConfig,
+    functionName: "claimableRefund",
+    args,
+    query: { enabled },
+  });
+  const renewed = useReadContract({
+    ...echoPayConfig,
+    functionName: "renewedTo",
+    args: validId(id) ? [id] : undefined,
+    query: { enabled: validId(id) },
+  });
+
+  return {
+    paidBy: (paid.data as bigint | undefined) ?? 0n,
+    canDispute: dispute.data === true,
+    claimableRefund: (refund.data as bigint | undefined) ?? 0n,
+    renewedTo: (renewed.data as bigint | undefined) ?? 0n,
+    refetch: () => {
+      void paid.refetch();
+      void dispute.refetch();
+      void refund.refetch();
+      void renewed.refetch();
+    },
+  };
+}
+
+/** Native USDC credited to the connected wallet and ready to withdraw. */
+export function usePendingWithdrawal() {
+  const { address } = useAccount();
+  const query = useReadContract({
+    ...echoPayConfig,
+    functionName: "pendingWithdrawal",
+    args: address ? [address] : undefined,
+    query: { enabled: isContractConfigured && !!address },
   });
   return {
-    reason: (query.data as string | undefined) ?? "",
+    amount: (query.data as bigint | undefined) ?? 0n,
     refetch: query.refetch,
   };
 }
@@ -128,48 +197,19 @@ export function useCreatorStats() {
   };
 }
 
-/** Extra per-invoice reads added in the hardened contract (renewedTo, canDispute). */
-export function useInvoiceGuards(id?: bigint, account?: Address) {
-  const enabled = isContractConfigured && id !== undefined && id > 0n;
-
-  const renewed = useReadContract({
-    ...echoPayConfig,
-    functionName: "renewedTo",
-    args: id !== undefined ? [id] : undefined,
-    query: { enabled, retry: 0 },
-  });
-
-  const dispute = useReadContract({
-    ...echoPayConfig,
-    functionName: "canDispute",
-    args: id !== undefined && account ? [id, account] : undefined,
-    query: { enabled: enabled && !!account, retry: 0 },
-  });
-
-  return {
-    /** undefined when the deployed contract predates `renewedTo` (call reverts). */
-    renewedTo: renewed.isError ? undefined : (renewed.data as bigint | undefined),
-    /** undefined when the deployed contract predates `canDispute`. */
-    canDispute: dispute.isError ? undefined : (dispute.data as boolean | undefined),
-    refetch: () => {
-      void renewed.refetch();
-      void dispute.refetch();
-    },
-  };
-}
+/* ------------------------------------------------------------------ */
+/*  Writes                                                             */
+/* ------------------------------------------------------------------ */
 
 function useTxWrite() {
   const config = useConfig();
-  const { writeContractAsync, data: hash, isPending, error, reset } =
-    useWriteContract();
+  const { writeContractAsync, data: hash, isPending, error, reset } = useWriteContract();
   const receipt = useWaitForTransactionReceipt({ hash, chainId: ARC_CHAIN_ID });
   const { ensureArc } = useEnsureArc();
 
-  // A receipt arriving does NOT mean success: a reverted tx also has a receipt.
-  const reverted = receipt.isSuccess && receipt.data?.status === "reverted";
-
-  /** Send, wait for the receipt, and throw if the tx reverted on-chain. */
+  /** Switch to Arc, send, wait for the receipt, and throw if the tx reverted on-chain. */
   const send = async (write: () => Promise<Hash>): Promise<Hash> => {
+    await ensureArc();
     const txHash = await write();
     const r = await waitForTransactionReceipt(config, {
       hash: txHash,
@@ -184,130 +224,128 @@ function useTxWrite() {
   return {
     send,
     writeContractAsync,
-    ensureArc,
     hash,
     isPending: isPending || receipt.isLoading,
+    // A receipt arriving does NOT mean success: a reverted tx also has a receipt.
     isSuccess: receipt.isSuccess && receipt.data?.status === "success",
-    isReverted: reverted,
     error: error || receipt.error,
     reset,
-    receipt,
   };
+}
+
+export interface CreateInvoiceParams {
+  description: string;
+  amount: bigint;
+  deadline: bigint;
+  splits: { account: `0x${string}`; bps: number }[];
+  arbiter: `0x${string}`;
+  reviewPeriod: bigint;
+  recurring: boolean;
+  intervalDays: number;
 }
 
 export function useCreateInvoice() {
   const tx = useTxWrite();
 
-  const createInvoice = async (params: {
-    description: string;
-    amount: bigint;
-    deadline: bigint;
-    splits: { account: `0x${string}`; bps: number }[];
-    recurring: boolean;
-    intervalDays: number;
-  }) => {
-    await tx.ensureArc();
-    return tx.send(() =>
+  const createInvoice = (p: CreateInvoiceParams) =>
+    tx.send(() =>
       tx.writeContractAsync({
         ...echoPayConfig,
         functionName: "createInvoice",
         args: [
-          params.description,
-          params.amount,
-          params.deadline,
-          params.splits,
-          params.recurring,
-          params.intervalDays,
+          p.description,
+          p.amount,
+          p.deadline,
+          p.splits,
+          p.arbiter,
+          p.reviewPeriod,
+          p.recurring,
+          p.intervalDays,
         ],
       }),
     );
-  };
 
   return { createInvoice, ...tx };
 }
 
-export function usePayInvoice() {
-  const tx = useTxWrite();
+export type EchoAction =
+  | "pay"
+  | "release"
+  | "refund"
+  | "claimRefund"
+  | "withdraw"
+  | "raiseDispute"
+  | "withdrawDispute"
+  | "resolveDispute"
+  | "refundStaleDispute"
+  | "renew"
+  | "cancelRecurring";
 
-  const payInvoice = async (id: bigint, amount: bigint) => {
-    await tx.ensureArc();
-    return tx.send(() =>
-      tx.writeContractAsync({
-        ...echoPayConfig,
-        functionName: "payInvoice",
-        args: [id],
-        value: amount,
-      }),
-    );
+/**
+ * Every invoice action, sharing one transaction state.
+ * `pending` names the action in flight so the UI can show a spinner on the right button.
+ */
+export function useEchoActions() {
+  const tx = useTxWrite();
+  const [pending, setPending] = useState<EchoAction | null>(null);
+
+  const run = async (action: EchoAction, write: () => Promise<Hash>) => {
+    setPending(action);
+    try {
+      return await tx.send(write);
+    } finally {
+      setPending(null);
+    }
   };
 
-  return { payInvoice, ...tx };
+  const w = tx.writeContractAsync;
+  const c = echoPayConfig;
+
+  return {
+    pending,
+    hash: tx.hash,
+    pay: (id: bigint, value: bigint) =>
+      run("pay", () => w({ ...c, functionName: "payInvoice", args: [id], value })),
+    release: (id: bigint) => run("release", () => w({ ...c, functionName: "release", args: [id] })),
+    refund: (id: bigint) => run("refund", () => w({ ...c, functionName: "refund", args: [id] })),
+    claimRefund: (id: bigint) =>
+      run("claimRefund", () => w({ ...c, functionName: "claimRefund", args: [id] })),
+    withdraw: () => run("withdraw", () => w({ ...c, functionName: "withdraw" })),
+    raiseDispute: (id: bigint, reason: string) =>
+      run("raiseDispute", () => w({ ...c, functionName: "raiseDispute", args: [id, reason] })),
+    withdrawDispute: (id: bigint) =>
+      run("withdrawDispute", () => w({ ...c, functionName: "withdrawDispute", args: [id] })),
+    resolveDispute: (id: bigint, refundBps: number) =>
+      run("resolveDispute", () =>
+        w({ ...c, functionName: "resolveDispute", args: [id, refundBps] }),
+      ),
+    refundStaleDispute: (id: bigint) =>
+      run("refundStaleDispute", () => w({ ...c, functionName: "refundStaleDispute", args: [id] })),
+    renew: (id: bigint) => run("renew", () => w({ ...c, functionName: "renewInvoice", args: [id] })),
+    cancelRecurring: (id: bigint) =>
+      run("cancelRecurring", () => w({ ...c, functionName: "cancelRecurring", args: [id] })),
+  };
 }
 
-export function useRaiseDispute() {
-  const tx = useTxWrite();
+/** Human-readable message for a failed action (wallet rejections return null = stay quiet). */
+export function actionError(err: unknown): string | null {
+  const msg = err instanceof Error ? err.message : String(err ?? "Transaction failed");
+  if (/user rejected|user denied|rejected the request/i.test(msg)) return null;
 
-  const raiseDispute = async (id: bigint, reason: string) => {
-    await tx.ensureArc();
-    return tx.send(() =>
-      tx.writeContractAsync({
-        ...echoPayConfig,
-        functionName: "raiseDispute",
-        args: [id, reason],
-      }),
-    );
+  const known: Record<string, string> = {
+    InvoiceExpired: "This invoice's deadline has passed.",
+    PaymentTooLarge: "That is more than the remaining balance.",
+    WrongStatus: "This invoice can't do that in its current state. Refresh and try again.",
+    ReviewPeriodActive: "The review period is still running.",
+    ReviewPeriodOver: "The review period has ended, so disputes are closed.",
+    NotAuthorized: "Your wallet isn't allowed to do this on this invoice.",
+    NoArbiter: "This invoice has no arbiter, so disputes are disabled.",
+    NothingToClaim: "Nothing to claim.",
+    DisputeNotStale: "The arbiter still has time to rule.",
+    TransferFailed: "The transfer to your wallet failed.",
   };
-
-  return { raiseDispute, ...tx };
-}
-
-export function useResolveDispute() {
-  const tx = useTxWrite();
-
-  const resolveDispute = async (id: bigint) => {
-    await tx.ensureArc();
-    return tx.send(() =>
-      tx.writeContractAsync({
-        ...echoPayConfig,
-        functionName: "resolveDispute",
-        args: [id],
-      }),
-    );
-  };
-
-  return { resolveDispute, ...tx };
-}
-
-export function useRenewInvoice() {
-  const tx = useTxWrite();
-
-  const renewInvoice = async (parentId: bigint) => {
-    await tx.ensureArc();
-    return tx.send(() =>
-      tx.writeContractAsync({
-        ...echoPayConfig,
-        functionName: "renewInvoice",
-        args: [parentId],
-      }),
-    );
-  };
-
-  return { renewInvoice, ...tx };
-}
-
-export function useCancelRecurring() {
-  const tx = useTxWrite();
-
-  const cancelRecurring = async (id: bigint) => {
-    await tx.ensureArc();
-    return tx.send(() =>
-      tx.writeContractAsync({
-        ...echoPayConfig,
-        functionName: "cancelRecurring",
-        args: [id],
-      }),
-    );
-  };
-
-  return { cancelRecurring, ...tx };
+  for (const [key, text] of Object.entries(known)) {
+    if (msg.includes(key)) return text;
+  }
+  return msg.length > 160 ? `${msg.slice(0, 157)}…` : msg;
 }

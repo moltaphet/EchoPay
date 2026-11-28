@@ -1,309 +1,419 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import { Test } from "forge-std/Test.sol";
 import { EchoPay } from "../src/EchoPay.sol";
+import { EchoPayBase } from "./Base.t.sol";
 
-contract EchoPayTest is Test {
-    EchoPay internal echo;
-
-    address internal creator = makeAddr("creator");
-    address internal alice = makeAddr("alice");
-    address internal bob = makeAddr("bob");
-    address internal payer = makeAddr("payer");
-
-    uint256 internal constant AMOUNT = 100 ether;
-
-    function setUp() public {
-        echo = new EchoPay();
-        vm.deal(payer, 10_000 ether);
-        vm.deal(alice, 1 ether);
-        vm.deal(bob, 1 ether);
-    }
-
-    function _single(address to) internal pure returns (EchoPay.RecipientShare[] memory s) {
-        s = new EchoPay.RecipientShare[](1);
-        s[0] = EchoPay.RecipientShare({ account: to, bps: 10_000 });
-    }
-
-    function _split50(address a, address b)
-        internal
-        pure
-        returns (EchoPay.RecipientShare[] memory s)
-    {
-        s = new EchoPay.RecipientShare[](2);
-        s[0] = EchoPay.RecipientShare({ account: a, bps: 5_000 });
-        s[1] = EchoPay.RecipientShare({ account: b, bps: 5_000 });
-    }
-
+/// @notice Core lifecycle tests for EchoPay v2 (escrow).
+contract EchoPayTest is EchoPayBase {
     /*//////////////////////////////////////////////////////////////
-                              CREATE
+                                CREATE
     //////////////////////////////////////////////////////////////*/
 
-    function test_createInvoice_success() public {
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("Design work", AMOUNT, 0, _single(alice), false, 0);
+    function test_create_storesEverything() public {
+        uint256 deadline = block.timestamp + 7 days;
+        uint256 id = _createWith(deadline, _split(alice, 6000, bob), arbiter, REVIEW, true, 30);
 
         EchoPay.Invoice memory inv = echo.getInvoice(id);
         assertEq(inv.id, 1);
         assertEq(inv.creator, creator);
+        assertEq(inv.arbiter, arbiter);
         assertEq(inv.amount, AMOUNT);
-        assertEq(inv.amountPaid, 0);
-        assertFalse(inv.fullyPaid);
-        assertFalse(inv.recurring);
-
-        EchoPay.RecipientShare[] memory splits = echo.getSplits(id);
-        assertEq(splits.length, 1);
-        assertEq(splits[0].account, alice);
-        assertEq(splits[0].bps, 10_000);
-    }
-
-    function test_createInvoice_withDeadlineAndRecurring() public {
-        uint256 deadline = block.timestamp + 7 days;
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("SaaS", AMOUNT, deadline, _single(alice), true, 30);
-
-        EchoPay.Invoice memory inv = echo.getInvoice(id);
+        assertEq(inv.deadline, deadline);
+        assertEq(inv.reviewPeriod, REVIEW);
+        assertEq(uint8(inv.status), uint8(EchoPay.Status.Open));
         assertTrue(inv.recurring);
         assertEq(inv.intervalDays, 30);
-        assertEq(inv.deadline, deadline);
+        assertEq(echo.getSplits(id).length, 2);
+        assertEq(echo.totalInvoices(), 1);
     }
 
-    function test_createInvoice_revertsBadSplits() public {
-        EchoPay.RecipientShare[] memory bad = new EchoPay.RecipientShare[](2);
-        bad[0] = EchoPay.RecipientShare({ account: alice, bps: 4_000 });
-        bad[1] = EchoPay.RecipientShare({ account: bob, bps: 4_000 }); // 8000 != 10000
+    function test_create_validation() public {
+        vm.startPrank(creator);
 
-        vm.prank(creator);
-        vm.expectRevert(EchoPay.InvalidSplits.selector);
-        echo.createInvoice("x", AMOUNT, 0, bad, false, 0);
-    }
+        vm.expectRevert(EchoPay.InvalidDescription.selector);
+        echo.createInvoice("", AMOUNT, 0, _single(alice), address(0), 0, false, 0);
 
-    function test_createInvoice_revertsPastDeadline() public {
-        vm.warp(1000);
-        vm.prank(creator);
+        vm.expectRevert(EchoPay.InvalidAmount.selector);
+        echo.createInvoice("x", 0, 0, _single(alice), address(0), 0, false, 0);
+
         vm.expectRevert(EchoPay.InvalidDeadline.selector);
-        echo.createInvoice("x", AMOUNT, 999, _single(alice), false, 0);
+        echo.createInvoice("x", AMOUNT, block.timestamp, _single(alice), address(0), 0, false, 0);
+
+        vm.expectRevert(EchoPay.InvalidReviewPeriod.selector);
+        echo.createInvoice("x", AMOUNT, 0, _single(alice), address(0), 91 days, false, 0);
+
+        vm.expectRevert(EchoPay.InvalidSplits.selector);
+        echo.createInvoice("x", AMOUNT, 0, _split(alice, 6000, alice), address(0), 0, false, 0);
+
+        vm.expectRevert(EchoPay.InvalidArbiter.selector);
+        echo.createInvoice("x", AMOUNT, 0, _single(alice), creator, 0, false, 0);
+
+        vm.expectRevert(EchoPay.InvalidArbiter.selector);
+        echo.createInvoice("x", AMOUNT, 0, _single(alice), alice, 0, false, 0);
+
+        vm.expectRevert(EchoPay.InvalidInterval.selector);
+        echo.createInvoice("x", AMOUNT, 0, _single(alice), address(0), 0, true, 0);
+
+        vm.expectRevert(EchoPay.InvalidInterval.selector);
+        echo.createInvoice("x", AMOUNT, 0, _single(alice), address(0), 0, false, 7);
+
+        vm.stopPrank();
     }
 
     /*//////////////////////////////////////////////////////////////
-                           PARTIAL PAYMENTS
+                           PAY → ESCROW
     //////////////////////////////////////////////////////////////*/
 
-    function test_partialPayment_thenFull() public {
+    function test_pay_holdsFundsInEscrow() public {
+        uint256 id = _create();
+        uint256 aliceBefore = alice.balance;
+
+        _pay(payer, id, 40 ether);
+        assertEq(echo.escrowed(id), 40 ether);
+        assertEq(address(echo).balance, 40 ether);
+        assertEq(alice.balance, aliceBefore, "recipient paid before release");
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Open));
+
+        _pay(payer, id, 60 ether);
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Funded));
+        assertEq(echo.releasableAt(id), block.timestamp + REVIEW);
+    }
+
+    function test_pay_rejectsOverpayAndZero() public {
+        uint256 id = _create();
+        vm.prank(payer);
+        vm.expectRevert(EchoPay.PaymentTooLarge.selector);
+        echo.payInvoice{ value: AMOUNT + 1 }(id);
+
+        vm.prank(payer);
+        vm.expectRevert(EchoPay.PaymentTooSmall.selector);
+        echo.payInvoice{ value: 0 }(id);
+    }
+
+    function test_pay_rejectsAfterFunded() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+        vm.prank(payer);
+        vm.expectRevert(EchoPay.WrongStatus.selector);
+        echo.payInvoice{ value: 1 }(id);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               RELEASE
+    //////////////////////////////////////////////////////////////*/
+
+    function test_release_byPayerEarly() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+
+        vm.prank(payer);
+        echo.release(id);
+
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Released));
+        assertEq(echo.pendingWithdrawal(alice), AMOUNT);
+        assertEq(_withdraw(alice), AMOUNT);
+        assertEq(address(echo).balance, 0);
+    }
+
+    function test_release_byAnyoneAfterReview() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+
+        vm.prank(stranger);
+        vm.expectRevert(EchoPay.ReviewPeriodActive.selector);
+        echo.release(id);
+
+        vm.warp(block.timestamp + REVIEW);
+        vm.prank(stranger);
+        echo.release(id);
+        assertEq(echo.pendingWithdrawal(alice), AMOUNT);
+    }
+
+    function test_release_zeroReviewIsImmediate() public {
+        uint256 id = _createWith(0, _single(alice), address(0), 0, false, 0);
+        _pay(payer, id, AMOUNT);
+        vm.prank(stranger);
+        echo.release(id);
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Released));
+    }
+
+    function test_release_splitsWithRemainderToLast() public {
+        uint256 id = _createWith(0, _split(alice, 3333, bob), address(0), 0, false, 0);
+        _pay(payer, id, AMOUNT);
+        echo.release(id);
+
+        uint256 a = echo.pendingWithdrawal(alice);
+        uint256 b = echo.pendingWithdrawal(bob);
+        assertEq(a, (AMOUNT * 3333) / 10_000);
+        assertEq(a + b, AMOUNT);
+    }
+
+    function test_withdraw_nothing() public {
+        vm.prank(alice);
+        vm.expectRevert(EchoPay.NothingToClaim.selector);
+        echo.withdraw();
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               REFUND
+    //////////////////////////////////////////////////////////////*/
+
+    function test_refund_byCreator_proRata() public {
+        uint256 id = _create();
+        _pay(payer, id, 70 ether);
+        _pay(payer2, id, 30 ether);
+
         vm.prank(creator);
-        uint256 id = echo.createInvoice("Partial", AMOUNT, 0, _single(alice), false, 0);
+        echo.refund(id);
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Refunded));
 
-        uint256 before = alice.balance;
-
-        vm.prank(payer);
-        echo.payInvoice{ value: 40 ether }(id);
-
-        EchoPay.Invoice memory inv = echo.getInvoice(id);
-        assertEq(inv.amountPaid, 40 ether);
-        assertFalse(inv.fullyPaid);
-        assertEq(echo.remainingAmount(id), 60 ether);
-        assertEq(alice.balance, before + 40 ether);
-        assertTrue(echo.isPayable(id));
+        assertEq(_claim(payer, id), 70 ether);
+        assertEq(_claim(payer2, id), 30 ether);
+        assertEq(address(echo).balance, 0);
 
         vm.prank(payer);
-        echo.payInvoice{ value: 60 ether }(id);
+        vm.expectRevert(EchoPay.NothingToClaim.selector);
+        echo.claimRefund(id);
+    }
 
-        inv = echo.getInvoice(id);
-        assertTrue(inv.fullyPaid);
-        assertEq(inv.amountPaid, AMOUNT);
-        assertEq(alice.balance, before + AMOUNT);
+    function test_refund_strangerOnlyWhenExpired() public {
+        uint256 id =
+            _createWith(block.timestamp + 1 days, _single(alice), arbiter, REVIEW, false, 0);
+        _pay(payer, id, 50 ether);
+
+        vm.prank(stranger);
+        vm.expectRevert(EchoPay.NotAuthorized.selector);
+        echo.refund(id);
+
+        vm.warp(block.timestamp + 2 days);
+        assertTrue(echo.isExpired(id));
+
+        vm.prank(stranger);
+        echo.refund(id);
+        assertEq(_claim(payer, id), 50 ether);
+    }
+
+    function test_refund_creatorCannotRefundReleased() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+        vm.prank(payer);
+        echo.release(id);
+
+        vm.prank(creator);
+        vm.expectRevert(EchoPay.WrongStatus.selector);
+        echo.refund(id);
+    }
+
+    function test_refund_creatorCancelsUnpaidInvoice() public {
+        uint256 id = _create();
+        vm.prank(creator);
+        echo.refund(id);
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Refunded));
         assertFalse(echo.isPayable(id));
     }
 
-    function test_pay_revertsOverpay() public {
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("Over", AMOUNT, 0, _single(alice), false, 0);
-
-        vm.prank(payer);
-        echo.payInvoice{ value: 30 ether }(id);
-
-        vm.prank(payer);
-        vm.expectRevert(EchoPay.PaymentTooLarge.selector);
-        echo.payInvoice{ value: 80 ether }(id);
-    }
-
-    function test_pay_revertsExpired() public {
-        uint256 deadline = block.timestamp + 1 days;
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("Exp", AMOUNT, deadline, _single(alice), false, 0);
-
-        vm.warp(deadline + 1);
-        assertTrue(echo.isExpired(id));
-
-        vm.prank(payer);
-        vm.expectRevert(EchoPay.InvoiceExpired.selector);
-        echo.payInvoice{ value: 1 ether }(id);
-    }
-
     /*//////////////////////////////////////////////////////////////
-                              SPLITS
+                               DISPUTES
     //////////////////////////////////////////////////////////////*/
 
-    function test_splitPayment_50_50() public {
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("Split", AMOUNT, 0, _split50(alice, bob), false, 0);
-
-        uint256 a0 = alice.balance;
-        uint256 b0 = bob.balance;
+    function test_dispute_arbiterSplits() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
 
         vm.prank(payer);
-        echo.payInvoice{ value: AMOUNT }(id);
+        echo.raiseDispute(id, "Half the work missing");
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Disputed));
+        (address by,,, string memory reason) = echo.getDispute(id);
+        assertEq(by, payer);
+        assertEq(reason, "Half the work missing");
 
-        assertEq(alice.balance, a0 + 50 ether);
-        assertEq(bob.balance, b0 + 50 ether);
-        assertTrue(echo.getInvoice(id).fullyPaid);
+        vm.prank(arbiter);
+        echo.resolveDispute(id, 4000); // 40% back to payer
+
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Resolved));
+        assertEq(echo.claimableRefund(id, payer), 40 ether);
+        assertEq(_claim(payer, id), 40 ether);
+        assertEq(_withdraw(alice), 60 ether);
+        assertEq(address(echo).balance, 0);
     }
 
-    function test_splitPartial_dustSafe() public {
-        // 1 wei payment with 1/3 + 2/3 style split via 3333/6667
-        EchoPay.RecipientShare[] memory s = new EchoPay.RecipientShare[](2);
-        s[0] = EchoPay.RecipientShare({ account: alice, bps: 3_333 });
-        s[1] = EchoPay.RecipientShare({ account: bob, bps: 6_667 });
+    function test_dispute_onlyArbiterResolves() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+        vm.prank(payer);
+        echo.raiseDispute(id, "x");
 
         vm.prank(creator);
-        uint256 id = echo.createInvoice("Dust", 3, 0, s, false, 0);
+        vm.expectRevert(EchoPay.NotArbiter.selector);
+        echo.resolveDispute(id, 0);
 
-        uint256 a0 = alice.balance;
-        uint256 b0 = bob.balance;
-
-        vm.prank(payer);
-        echo.payInvoice{ value: 3 }(id);
-
-        // total should equal payment
-        assertEq((alice.balance - a0) + (bob.balance - b0), 3);
-        assertTrue(echo.getInvoice(id).fullyPaid);
+        vm.prank(arbiter);
+        vm.expectRevert(EchoPay.InvalidBps.selector);
+        echo.resolveDispute(id, 10_001);
     }
 
-    /*//////////////////////////////////////////////////////////////
-                             DISPUTES
-    //////////////////////////////////////////////////////////////*/
-
-    function test_dispute_blocksPayment_thenResolve() public {
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("Disp", AMOUNT, 0, _single(alice), false, 0);
-
+    function test_dispute_requiresArbiter() public {
+        uint256 id = _createWith(0, _single(alice), address(0), REVIEW, false, 0);
+        _pay(payer, id, AMOUNT);
         vm.prank(payer);
-        echo.payInvoice{ value: 10 ether }(id);
+        vm.expectRevert(EchoPay.NoArbiter.selector);
+        echo.raiseDispute(id, "x");
+    }
 
+    function test_dispute_blocksPaymentAndRelease() public {
+        uint256 id = _create();
+        _pay(payer, id, 20 ether);
         vm.prank(payer);
-        echo.raiseDispute(id, "Wrong amount listed");
+        echo.raiseDispute(id, "x");
 
-        assertTrue(echo.getInvoice(id).disputed);
-        assertEq(echo.getDisputeReason(id), "Wrong amount listed");
-
-        vm.prank(payer);
-        vm.expectRevert(EchoPay.InvoiceDisputed.selector);
+        vm.prank(payer2);
+        vm.expectRevert(EchoPay.WrongStatus.selector);
         echo.payInvoice{ value: 1 ether }(id);
 
-        vm.prank(creator);
-        echo.resolveDispute(id);
-
-        assertFalse(echo.getInvoice(id).disputed);
-
         vm.prank(payer);
-        echo.payInvoice{ value: 90 ether }(id);
-        assertTrue(echo.getInvoice(id).fullyPaid);
+        vm.expectRevert(EchoPay.WrongStatus.selector);
+        echo.release(id);
     }
 
-    function test_dispute_onlyAuthorized() public {
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("Auth", AMOUNT, 0, _single(alice), false, 0);
+    function test_dispute_notAfterReviewPeriod() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+        vm.warp(block.timestamp + REVIEW);
+        vm.prank(payer);
+        vm.expectRevert(EchoPay.ReviewPeriodOver.selector);
+        echo.raiseDispute(id, "too late");
+    }
 
-        vm.prank(bob);
+    function test_dispute_withdrawRestoresClock() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+        uint256 endsAt = echo.releasableAt(id);
+
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(payer);
+        echo.raiseDispute(id, "checking");
+
+        vm.warp(block.timestamp + 5 days);
+        vm.prank(payer2);
         vm.expectRevert(EchoPay.NotAuthorized.selector);
-        echo.raiseDispute(id, "nope");
+        echo.withdrawDispute(id);
+
+        vm.prank(payer);
+        echo.withdrawDispute(id);
+
+        assertEq(uint8(_status(id)), uint8(EchoPay.Status.Funded));
+        assertEq(echo.releasableAt(id), endsAt + 5 days, "frozen time not credited");
+    }
+
+    function test_dispute_creatorConcedesWithRefund() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+        vm.prank(payer);
+        echo.raiseDispute(id, "x");
+
+        vm.prank(creator);
+        echo.refund(id);
+        assertEq(_claim(payer, id), AMOUNT);
+        (address by,,,) = echo.getDispute(id);
+        assertEq(by, address(0), "dispute not cleared");
+    }
+
+    function test_dispute_staleRefundsPayers() public {
+        uint256 id = _create();
+        _pay(payer, id, AMOUNT);
+        vm.prank(payer);
+        echo.raiseDispute(id, "x");
+
+        vm.warp(block.timestamp + 29 days);
+        vm.expectRevert(EchoPay.DisputeNotStale.selector);
+        echo.refundStaleDispute(id);
+
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(stranger);
+        echo.refundStaleDispute(id);
+        assertEq(_claim(payer, id), AMOUNT);
     }
 
     /*//////////////////////////////////////////////////////////////
-                             RECURRING
+                              RECURRING
     //////////////////////////////////////////////////////////////*/
 
-    function test_recurring_renew() public {
+    function test_recurring_renewAfterRelease() public {
+        uint256 id = _createWith(0, _single(alice), arbiter, REVIEW, true, 30);
+        _pay(payer, id, AMOUNT);
+
         vm.prank(creator);
-        uint256 id = echo.createInvoice("Sub", AMOUNT, 0, _single(alice), true, 30);
+        vm.expectRevert(EchoPay.WrongStatus.selector);
+        echo.renewInvoice(id); // not released yet
 
         vm.prank(payer);
-        echo.payInvoice{ value: AMOUNT }(id);
-
-        EchoPay.Invoice memory inv = echo.getInvoice(id);
-        assertTrue(inv.fullyPaid);
-        assertEq(inv.nextRenewalAt, block.timestamp + 30 days);
+        echo.release(id);
 
         vm.prank(creator);
         vm.expectRevert(EchoPay.RenewalNotReady.selector);
         echo.renewInvoice(id);
 
         vm.warp(block.timestamp + 30 days);
+        vm.prank(creator);
+        uint256 child = echo.renewInvoice(id);
+
+        EchoPay.Invoice memory c = echo.getInvoice(child);
+        assertEq(c.parentId, id);
+        assertEq(c.arbiter, arbiter);
+        assertEq(c.reviewPeriod, REVIEW);
+        assertEq(uint8(c.status), uint8(EchoPay.Status.Open));
+        assertEq(echo.renewedTo(id), child);
 
         vm.prank(creator);
-        uint256 newId = echo.renewInvoice(id);
-
-        EchoPay.Invoice memory child = echo.getInvoice(newId);
-        assertEq(child.amount, AMOUNT);
-        assertEq(child.parentId, id);
-        assertTrue(child.recurring);
-        assertFalse(child.fullyPaid);
-        assertFalse(echo.getInvoice(id).cancelled); // renewal is not a cancellation
-        assertEq(echo.renewedTo(id), newId); // parent locked against double renew
+        vm.expectRevert(EchoPay.AlreadyRenewed.selector);
+        echo.renewInvoice(id);
     }
 
-    function test_cancelRecurring() public {
-        vm.prank(creator);
-        uint256 id = echo.createInvoice("Sub", AMOUNT, 0, _single(alice), true, 30);
-
-        // Current period remains payable; cancel only blocks renewals.
+    function test_recurring_cancelStopsRenewal() public {
+        uint256 id = _createWith(0, _single(alice), arbiter, REVIEW, true, 1);
         vm.prank(creator);
         echo.cancelRecurring(id);
-        assertTrue(echo.getInvoice(id).cancelled);
 
+        _pay(payer, id, AMOUNT); // still payable
         vm.prank(payer);
-        echo.payInvoice{ value: AMOUNT }(id);
-        assertTrue(echo.getInvoice(id).fullyPaid);
+        echo.release(id);
+        vm.warp(block.timestamp + 2 days);
 
-        vm.warp(block.timestamp + 30 days);
         vm.prank(creator);
-        vm.expectRevert(EchoPay.InvoiceCancelled.selector);
+        vm.expectRevert(EchoPay.RecurringCancelled.selector);
         echo.renewInvoice(id);
     }
 
     /*//////////////////////////////////////////////////////////////
-                              STATS
+                                STATS
     //////////////////////////////////////////////////////////////*/
 
     function test_creatorStats() public {
-        vm.startPrank(creator);
-        uint256 a = echo.createInvoice("A", 50 ether, 0, _single(alice), false, 0);
-        uint256 b = echo.createInvoice("B", 50 ether, 0, _single(alice), false, 0);
-        vm.stopPrank();
+        uint256 a = _create(); // released
+        uint256 b = _create(); // refunded
+        uint256 c = _create(); // funded
+        _create(); // open
 
+        _pay(payer, a, AMOUNT);
         vm.prank(payer);
-        echo.payInvoice{ value: 50 ether }(a);
+        echo.release(a);
 
-        vm.prank(payer);
-        echo.payInvoice{ value: 20 ether }(b);
+        _pay(payer, b, 10 ether);
+        vm.prank(creator);
+        echo.refund(b);
+
+        _pay(payer, c, AMOUNT);
 
         EchoPay.CreatorStats memory s = echo.getCreatorStats(creator);
-        assertEq(s.invoiceCount, 2);
-        assertEq(s.totalInvoiced, 100 ether);
-        assertEq(s.totalReceived, 70 ether);
-        assertEq(s.fullyPaidCount, 1);
-        assertEq(s.partialCount, 1);
-    }
-
-    function test_getMyInvoices() public {
-        vm.prank(creator);
-        echo.createInvoice("one", AMOUNT, 0, _single(alice), false, 0);
-        vm.prank(creator);
-        echo.createInvoice("two", AMOUNT, 0, _single(bob), false, 0);
-
-        EchoPay.Invoice[] memory mine = echo.getMyInvoices(creator);
-        assertEq(mine.length, 2);
-        assertEq(mine[1].description, "two");
+        assertEq(s.invoiceCount, 4);
+        assertEq(s.releasedCount, 1);
+        assertEq(s.refundedCount, 1);
+        assertEq(s.fundedCount, 1);
+        assertEq(s.openCount, 1);
+        assertEq(s.totalReleased, AMOUNT);
+        assertEq(s.totalRefunded, 10 ether);
+        assertEq(s.inEscrow, AMOUNT);
+        assertEq(echo.getMyInvoices(creator).length, 4);
     }
 }

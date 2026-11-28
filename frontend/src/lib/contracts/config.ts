@@ -39,8 +39,9 @@ export const ARC_CHAIN_ID = arcTestnet.id;
  * EchoPay on Arc Testnet (deployed).
  * Override anytime with NEXT_PUBLIC_ECHOPAY_ADDRESS.
  */
-export const DEPLOYED_ECHOPAY =
-  "0xF1f2924807314555d933bE00C75FD664d917DFE5" as const satisfies Address;
+// v2 (escrow) is not deployed yet. Set this, or NEXT_PUBLIC_ECHOPAY_ADDRESS, after deploying.
+// Pointing the v2 UI at the v1 contract (0xF1f2…DFE5) would break: the ABIs differ.
+export const DEPLOYED_ECHOPAY = zeroAddress as Address;
 
 const envAddress = process.env.NEXT_PUBLIC_ECHOPAY_ADDRESS?.trim();
 

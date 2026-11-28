@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useAccount } from "wagmi";
-import { FilePlus2, Inbox, RefreshCw, Search, Filter } from "lucide-react";
+import { FilePlus2, Inbox, RefreshCw, Search, Filter, Loader2, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -15,7 +15,12 @@ import {
   useMyInvoices,
   useCreatorStats,
   useContractReady,
+  usePendingWithdrawal,
+  useEchoActions,
+  actionError,
 } from "@/hooks/use-echo-contract";
+import { toast } from "sonner";
+import { formatUsdc } from "@/lib/format";
 import {
   getInvoiceStatus,
   type Invoice,
@@ -34,6 +39,8 @@ export default function DashboardPage() {
   const { stats, isLoading: statsLoading, refetch: refetchStats } =
     useCreatorStats();
 
+  const credit = usePendingWithdrawal();
+  const actions = useEchoActions();
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<StatusFilter>("all");
   const [sort, setSort] = useState<SortKey>("newest");
@@ -48,14 +55,18 @@ export default function DashboardPage() {
           inv.description.toLowerCase().includes(q) ||
           inv.id.toString().includes(q) ||
           inv.creator.toLowerCase().includes(q) ||
-          inv.lastPayer.toLowerCase().includes(q),
+          inv.arbiter.toLowerCase().includes(q),
       );
     }
 
     if (status === "recurring") {
       list = list.filter((inv) => inv.recurring);
     } else if (status !== "all") {
-      list = list.filter((inv) => getInvoiceStatus(inv) === status);
+      list = list.filter((inv) => {
+        const st = getInvoiceStatus(inv);
+        // "In escrow" groups both review states.
+        return status === "in_review" ? st === "in_review" || st === "releasable" : st === status;
+      });
     }
 
     list.sort((a, b) => {
@@ -84,8 +95,10 @@ export default function DashboardPage() {
     { id: "all", label: "All" },
     { id: "pending", label: "Pending" },
     { id: "partial", label: "Partial" },
-    { id: "paid", label: "Paid" },
+    { id: "in_review", label: "In escrow" },
     { id: "disputed", label: "Disputed" },
+    { id: "released", label: "Released" },
+    { id: "refunded", label: "Refunded" },
     { id: "expired", label: "Expired" },
     { id: "recurring", label: "Recurring" },
   ];
@@ -124,6 +137,40 @@ export default function DashboardPage() {
           </Button>
         </div>
       </div>
+
+      {isConnected && credit.amount > 0n && (
+        <div className="mb-6 flex flex-col gap-3 rounded-xl border border-echo-success/25 bg-echo-success/10 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="text-sm">
+            <p className="font-medium text-echo-success">
+              {formatUsdc(credit.amount)} USDC ready to withdraw
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Your share of released invoices, held by the contract until you withdraw.
+            </p>
+          </div>
+          <Button
+            size="sm"
+            disabled={actions.pending !== null}
+            onClick={async () => {
+              try {
+                await actions.withdraw();
+                toast.success("Withdrawn to your wallet");
+                void credit.refetch();
+              } catch (err) {
+                const msg = actionError(err);
+                if (msg) toast.error(msg);
+              }
+            }}
+          >
+            {actions.pending === "withdraw" ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Wallet className="size-3.5" />
+            )}
+            Withdraw
+          </Button>
+        </div>
+      )}
 
       {!isContractConfigured && (
         <div className="mb-6 rounded-xl border border-echo-warn/25 bg-echo-warn/10 p-4 text-sm text-echo-warn">

@@ -15,15 +15,15 @@ const faqs = [
   },
   {
     q: "How do multi-recipient splits work?",
-    a: "When you create an invoice you assign basis-point shares (must total 100%). Each payment is distributed automatically to those addresses.",
+    a: "When you create an invoice you assign basis-point shares (must total 100%). When escrow is released, each recipient is credited their share and withdraws it from the dashboard.",
   },
   {
     q: "What happens if a deadline passes?",
-    a: "Unpaid invoices with a deadline stop accepting payments after expiry. Fully paid invoices stay settled; recurring renewals are separate.",
+    a: "An invoice that is not fully paid by its deadline stops accepting payments, and anyone can trigger a refund so payers get their money back from escrow.",
   },
   {
-    q: "Who can open a dispute?",
-    a: "The invoice creator or the last payer can flag a dispute, which freezes further payments until the creator resolves it.",
+    q: "How does escrow protect payers?",
+    a: "Payments stay in the contract until a majority payer approves or the review period ends. If the invoice has an arbiter, any payer who paid at least 10% can dispute during review; the arbiter then decides how the escrow is split. If the arbiter doesn't rule within 30 days, payers are refunded.",
   },
   {
     q: "Is EchoPay free on testnet?",

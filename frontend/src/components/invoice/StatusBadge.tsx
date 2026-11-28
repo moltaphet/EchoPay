@@ -8,11 +8,15 @@ const map: Record<
     variant: "success" | "default" | "warn" | "destructive" | "secondary";
   }
 > = {
-  paid: { label: "Paid", variant: "success" },
   pending: { label: "Pending", variant: "default" },
   partial: { label: "Partial", variant: "warn" },
-  expired: { label: "Expired", variant: "destructive" },
+  in_review: { label: "In escrow", variant: "warn" },
+  releasable: { label: "Ready to release", variant: "success" },
   disputed: { label: "Disputed", variant: "destructive" },
+  released: { label: "Released", variant: "success" },
+  refunded: { label: "Refunded", variant: "secondary" },
+  resolved: { label: "Resolved", variant: "secondary" },
+  expired: { label: "Expired", variant: "destructive" },
 };
 
 export function StatusBadge({ status }: { status: InvoiceStatus }) {

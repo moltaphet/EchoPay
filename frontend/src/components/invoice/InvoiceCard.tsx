@@ -49,7 +49,7 @@ export function InvoiceCard({ invoice }: { invoice: Invoice }) {
                   USDC
                 </span>
               </p>
-              {!invoice.fullyPaid && invoice.amountPaid > 0n && (
+              {invoice.status === 0 && invoice.amountPaid > 0n && (
                 <p className="mt-1 text-xs text-muted-foreground">
                   {formatUsdc(remaining)} left
                 </p>
@@ -62,7 +62,7 @@ export function InvoiceCard({ invoice }: { invoice: Invoice }) {
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1">
               <Users className="size-3.5" />
-              Split settlement
+              Escrow · split settlement
             </span>
             <span className="inline-flex items-center gap-1 group-hover:text-echo-cyan transition-colors">
               View
