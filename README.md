@@ -1,5 +1,7 @@
 # EchoPay
 
+[![CI](https://github.com/moltaphet/EchoPay/actions/workflows/ci.yml/badge.svg)](https://github.com/moltaphet/EchoPay/actions/workflows/ci.yml)
+
 **Advanced on-chain invoices. Native USDC. Settled on Arc.**
 
 EchoPay is a production-grade invoicing dApp for **Arc Network Testnet**: partial payments, multi-recipient splits, recurring renewals, disputes, analytics, QR checkout, and searchable dashboards.
@@ -72,8 +74,8 @@ function createInvoice(
 
 function payInvoice(uint256 id) external payable;  // partial OK
 
-function raiseDispute(uint256 id, string reason) external;
-function resolveDispute(uint256 id) external;      // creator
+function raiseDispute(uint256 id, string reason) external; // creator, or a payer with >= 10% paid
+function resolveDispute(uint256 id) external;      // creator; extends deadline by time spent disputed
 
 function renewInvoice(uint256 parentId) external returns (uint256 newId);
 function cancelRecurring(uint256 id) external;     // blocks future renewals
@@ -85,6 +87,9 @@ function getCreatorStats(address creator) external view returns (CreatorStats);
 function remainingAmount(uint256 id) external view returns (uint256);
 function isPayable(uint256 id) external view returns (bool);
 function isExpired(uint256 id) external view returns (bool);
+function canDispute(uint256 id, address account) external view returns (bool);
+function paidBy(uint256 id, address payer) external view returns (uint256);
+function renewedTo(uint256 parentId) external view returns (uint256); // 0 = not renewed
 ```
 
 ### Events
@@ -98,16 +103,19 @@ function isExpired(uint256 id) external view returns (bool);
 
 ```bash
 cd EchoPay
-forge install   # if needed
+git submodule update --init   # forge-std
 forge test -vv
 
-cp .env.example .env   # PRIVATE_KEY, ARC_RPC_URL
-source .env
+# Store the deployer key in an encrypted Foundry keystore (once)
+cast wallet import arc-deployer --interactive
+
 forge script script/Deploy.s.sol:DeployEchoPay \
-  --rpc-url $ARC_RPC_URL \
-  --broadcast \
-  --private-key $PRIVATE_KEY
+  --rpc-url https://rpc.testnet.arc.network \
+  --account arc-deployer \
+  --broadcast
 ```
+
+The script also accepts `PRIVATE_KEY` from the environment, but the keystore keeps the key out of plain-text files and shell history.
 
 > **Note:** This is a breaking contract upgrade vs. the original single-pay EchoPay. Redeploy and update the frontend address.
 

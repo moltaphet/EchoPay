@@ -1,0 +1,5 @@
+{
+  "filter_paths": "lib|test|script",
+  "detectors_to_exclude": "timestamp,low-level-calls,incorrect-equality,calls-loop,solc-version,naming-convention",
+  "fail_on": "low"
+}

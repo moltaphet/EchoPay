@@ -229,12 +229,16 @@ contract EchoPay {
             }
         }
 
-        _distribute(id, msg.value);
-
-        emit PaymentReceived(id, msg.sender, msg.value, inv.amountPaid, inv.amount - inv.amountPaid, fullyPaid);
+        // Emit before the external calls so event order and the reported running totals
+        // stay correct even if a split recipient re-enters payInvoice.
+        emit PaymentReceived(
+            id, msg.sender, msg.value, inv.amountPaid, inv.amount - inv.amountPaid, fullyPaid
+        );
         if (fullyPaid) {
             emit InvoiceSettled(id, msg.sender, inv.amount);
         }
+
+        _distribute(id, msg.value);
     }
 
     /**
@@ -312,9 +316,8 @@ contract EchoPay {
         }
 
         uint256 rootId = parent.parentId == 0 ? parentId : parent.parentId;
-        uint256 newDeadline = parent.deadline == 0
-            ? 0
-            : block.timestamp + (parent.deadline - parent.createdAt);
+        uint256 newDeadline =
+            parent.deadline == 0 ? 0 : block.timestamp + (parent.deadline - parent.createdAt);
 
         newId = _mintInvoice(
             parent.creator,
@@ -514,7 +517,9 @@ contract EchoPay {
 
         _creatorInvoices[creator].push(id);
 
-        emit InvoiceCreated(id, creator, amount, description, deadline, recurring, intervalDays, parentId);
+        emit InvoiceCreated(
+            id, creator, amount, description, deadline, recurring, intervalDays, parentId
+        );
     }
 
     function _canPayerDispute(uint256 id, uint256 amount, address account)
@@ -535,7 +540,7 @@ contract EchoPay {
         uint256 len = splits.length;
         if (len == 0 || len > MAX_SPLITS) revert InvalidSplits();
 
-        uint256 totalBps;
+        uint256 totalBps = 0;
         for (uint256 i = 0; i < len;) {
             if (splits[i].account == address(0) || splits[i].bps == 0) revert InvalidSplits();
             totalBps += splits[i].bps;
@@ -552,7 +557,7 @@ contract EchoPay {
     function _distribute(uint256 id, uint256 payment) internal {
         RecipientShare[] storage splits = _splits[id];
         uint256 len = splits.length;
-        uint256 distributed;
+        uint256 distributed = 0;
 
         for (uint256 i = 0; i < len;) {
             uint256 share;
@@ -564,7 +569,7 @@ contract EchoPay {
             }
 
             if (share > 0) {
-                (bool ok,) = splits[i].account.call{value: share}("");
+                (bool ok,) = splits[i].account.call{ value: share }("");
                 if (!ok) revert TransferFailed();
             }
             unchecked {

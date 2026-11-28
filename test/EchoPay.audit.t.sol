@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {Test} from "forge-std/Test.sol";
-import {EchoPay} from "../src/EchoPay.sol";
+import { Test, Vm } from "forge-std/Test.sol";
+import { EchoPay } from "../src/EchoPay.sol";
 
 /// @dev Recipient that rejects native transfers.
 contract RejectingRecipient {
@@ -31,7 +31,7 @@ contract ReentrantRecipient {
         if (echo.isPayable(targetId)) {
             uint256 rem = echo.remainingAmount(targetId);
             uint256 amt = msg.value < rem ? msg.value : rem;
-            if (amt > 0) echo.payInvoice{value: amt}(targetId);
+            if (amt > 0) echo.payInvoice{ value: amt }(targetId);
         }
     }
 }
@@ -56,7 +56,7 @@ contract EchoPayAuditTest is Test {
 
     function _single(address to) internal pure returns (EchoPay.RecipientShare[] memory s) {
         s = new EchoPay.RecipientShare[](1);
-        s[0] = EchoPay.RecipientShare({account: to, bps: 10_000});
+        s[0] = EchoPay.RecipientShare({ account: to, bps: 10_000 });
     }
 
     function _split(address a, uint16 bpsA, address b)
@@ -65,8 +65,8 @@ contract EchoPayAuditTest is Test {
         returns (EchoPay.RecipientShare[] memory s)
     {
         s = new EchoPay.RecipientShare[](2);
-        s[0] = EchoPay.RecipientShare({account: a, bps: bpsA});
-        s[1] = EchoPay.RecipientShare({account: b, bps: 10_000 - bpsA});
+        s[0] = EchoPay.RecipientShare({ account: a, bps: bpsA });
+        s[1] = EchoPay.RecipientShare({ account: b, bps: 10_000 - bpsA });
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -79,7 +79,7 @@ contract EchoPayAuditTest is Test {
         uint256 id = echo.createInvoice("Job", AMOUNT, 0, _single(alice), false, 0);
 
         vm.prank(griefer);
-        echo.payInvoice{value: 1}(id);
+        echo.payInvoice{ value: 1 }(id);
 
         vm.prank(griefer);
         vm.expectRevert(EchoPay.NotAuthorized.selector);
@@ -87,7 +87,7 @@ contract EchoPayAuditTest is Test {
 
         // Real payer still settles.
         vm.prank(payer);
-        echo.payInvoice{value: AMOUNT - 1}(id);
+        echo.payInvoice{ value: AMOUNT - 1 }(id);
         assertTrue(echo.getInvoice(id).fullyPaid);
     }
 
@@ -97,7 +97,7 @@ contract EchoPayAuditTest is Test {
         uint256 id = echo.createInvoice("Job", AMOUNT, 0, _single(alice), false, 0);
 
         vm.prank(payer);
-        echo.payInvoice{value: 10 ether}(id);
+        echo.payInvoice{ value: 10 ether }(id);
 
         vm.prank(payer);
         echo.raiseDispute(id, "Work not delivered");
@@ -110,11 +110,11 @@ contract EchoPayAuditTest is Test {
         uint256 id = echo.createInvoice("Job", AMOUNT, 0, _single(alice), false, 0);
 
         vm.prank(payer);
-        echo.payInvoice{value: 50 ether}(id);
+        echo.payInvoice{ value: 50 ether }(id);
 
         vm.deal(bob, 100 ether);
         vm.prank(bob);
-        echo.payInvoice{value: 10 ether}(id);
+        echo.payInvoice{ value: 10 ether }(id);
 
         vm.prank(payer);
         echo.raiseDispute(id, "Work not delivered");
@@ -128,7 +128,7 @@ contract EchoPayAuditTest is Test {
         uint256 id = echo.createInvoice("Job", AMOUNT, deadline, _single(alice), false, 0);
 
         vm.prank(payer);
-        echo.payInvoice{value: 10 ether}(id);
+        echo.payInvoice{ value: 10 ether }(id);
         vm.prank(payer);
         echo.raiseDispute(id, "hold on");
 
@@ -139,7 +139,7 @@ contract EchoPayAuditTest is Test {
 
         assertTrue(echo.isPayable(id), "invoice died during dispute");
         vm.prank(payer);
-        echo.payInvoice{value: 90 ether}(id);
+        echo.payInvoice{ value: 90 ether }(id);
         assertTrue(echo.getInvoice(id).fullyPaid);
     }
 
@@ -152,7 +152,7 @@ contract EchoPayAuditTest is Test {
         vm.prank(creator);
         uint256 id = echo.createInvoice("Sub", AMOUNT, 0, _single(alice), true, 30);
         vm.prank(payer);
-        echo.payInvoice{value: AMOUNT}(id);
+        echo.payInvoice{ value: AMOUNT }(id);
         vm.warp(block.timestamp + 30 days);
 
         vm.prank(creator);
@@ -176,11 +176,12 @@ contract EchoPayAuditTest is Test {
     function test_rejectingRecipient_revertsCleanly() public {
         RejectingRecipient bad = new RejectingRecipient();
         vm.prank(creator);
-        uint256 id = echo.createInvoice("Bad", AMOUNT, 0, _split(alice, 5_000, address(bad)), false, 0);
+        uint256 id =
+            echo.createInvoice("Bad", AMOUNT, 0, _split(alice, 5_000, address(bad)), false, 0);
 
         vm.prank(payer);
         vm.expectRevert(EchoPay.TransferFailed.selector);
-        echo.payInvoice{value: 1 ether}(id);
+        echo.payInvoice{ value: 1 ether }(id);
 
         assertEq(echo.getInvoice(id).amountPaid, 0);
         assertEq(address(echo).balance, 0);
@@ -190,17 +191,44 @@ contract EchoPayAuditTest is Test {
     function test_reentrantRecipient_accountingHolds() public {
         ReentrantRecipient re = new ReentrantRecipient(echo);
         vm.prank(creator);
-        uint256 id = echo.createInvoice("Re", AMOUNT, 0, _split(alice, 5_000, address(re)), false, 0);
+        uint256 id =
+            echo.createInvoice("Re", AMOUNT, 0, _split(alice, 5_000, address(re)), false, 0);
         re.setTarget(id);
 
         vm.prank(payer);
-        echo.payInvoice{value: 40 ether}(id);
+        echo.payInvoice{ value: 40 ether }(id);
 
         EchoPay.Invoice memory inv = echo.getInvoice(id);
         assertLe(inv.amountPaid, inv.amount);
         assertEq(address(echo).balance, 0, "contract kept funds");
         // 40 paid by payer + 20 re-paid by the reentrant recipient
         assertEq(inv.amountPaid, 60 ether);
+    }
+
+    /// Events must reflect each payment's own running total, in order, even under re-entrancy.
+    function test_reentrantRecipient_eventsInOrder() public {
+        ReentrantRecipient re = new ReentrantRecipient(echo);
+        vm.prank(creator);
+        uint256 id =
+            echo.createInvoice("Re", AMOUNT, 0, _split(alice, 5_000, address(re)), false, 0);
+        re.setTarget(id);
+
+        vm.recordLogs();
+        vm.prank(payer);
+        echo.payInvoice{ value: 40 ether }(id);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        bytes32 sig = EchoPay.PaymentReceived.selector;
+        uint256[2] memory paidTotals;
+        uint256 n;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].topics[0] != sig) continue;
+            (, uint256 amountPaid,,) = abi.decode(logs[i].data, (uint256, uint256, uint256, bool));
+            paidTotals[n++] = amountPaid;
+        }
+        assertEq(n, 2);
+        assertEq(paidTotals[0], 40 ether, "outer payment reported wrong total");
+        assertEq(paidTotals[1], 60 ether);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -218,7 +246,7 @@ contract EchoPayAuditTest is Test {
         uint256 a0 = alice.balance;
         uint256 b0 = bob.balance;
         vm.prank(payer);
-        echo.payInvoice{value: pay}(id);
+        echo.payInvoice{ value: pay }(id);
 
         assertEq((alice.balance - a0) + (bob.balance - b0), pay);
         assertEq(address(echo).balance, 0);
@@ -236,7 +264,7 @@ contract EchoPayAuditTest is Test {
             if (rem == 0) break;
             uint256 p = bound(parts[i], 1, rem);
             vm.prank(payer);
-            echo.payInvoice{value: p}(id);
+            echo.payInvoice{ value: p }(id);
         }
         EchoPay.Invoice memory inv = echo.getInvoice(id);
         assertLe(inv.amountPaid, inv.amount);
