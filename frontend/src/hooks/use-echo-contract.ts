@@ -6,8 +6,11 @@ import {
   useWriteContract,
   useWaitForTransactionReceipt,
   useChainId,
+  useConfig,
   useSwitchChain,
 } from "wagmi";
+import { waitForTransactionReceipt } from "wagmi/actions";
+import type { Address, Hash } from "viem";
 import { echoPayConfig, isContractConfigured, ARC_CHAIN_ID } from "@/lib/contracts/config";
 import type { CreatorStats, Invoice, RecipientShare } from "@/lib/contracts/types";
 
@@ -125,18 +128,67 @@ export function useCreatorStats() {
   };
 }
 
-function useTxWrite() {
-  const { writeContractAsync, data: hash, isPending, error, reset } =
-    useWriteContract();
-  const receipt = useWaitForTransactionReceipt({ hash });
-  const { ensureArc } = useEnsureArc();
+/** Extra per-invoice reads added in the hardened contract (renewedTo, canDispute). */
+export function useInvoiceGuards(id?: bigint, account?: Address) {
+  const enabled = isContractConfigured && id !== undefined && id > 0n;
+
+  const renewed = useReadContract({
+    ...echoPayConfig,
+    functionName: "renewedTo",
+    args: id !== undefined ? [id] : undefined,
+    query: { enabled, retry: 0 },
+  });
+
+  const dispute = useReadContract({
+    ...echoPayConfig,
+    functionName: "canDispute",
+    args: id !== undefined && account ? [id, account] : undefined,
+    query: { enabled: enabled && !!account, retry: 0 },
+  });
 
   return {
+    /** undefined when the deployed contract predates `renewedTo` (call reverts). */
+    renewedTo: renewed.isError ? undefined : (renewed.data as bigint | undefined),
+    /** undefined when the deployed contract predates `canDispute`. */
+    canDispute: dispute.isError ? undefined : (dispute.data as boolean | undefined),
+    refetch: () => {
+      void renewed.refetch();
+      void dispute.refetch();
+    },
+  };
+}
+
+function useTxWrite() {
+  const config = useConfig();
+  const { writeContractAsync, data: hash, isPending, error, reset } =
+    useWriteContract();
+  const receipt = useWaitForTransactionReceipt({ hash, chainId: ARC_CHAIN_ID });
+  const { ensureArc } = useEnsureArc();
+
+  // A receipt arriving does NOT mean success: a reverted tx also has a receipt.
+  const reverted = receipt.isSuccess && receipt.data?.status === "reverted";
+
+  /** Send, wait for the receipt, and throw if the tx reverted on-chain. */
+  const send = async (write: () => Promise<Hash>): Promise<Hash> => {
+    const txHash = await write();
+    const r = await waitForTransactionReceipt(config, {
+      hash: txHash,
+      chainId: ARC_CHAIN_ID,
+    });
+    if (r.status !== "success") {
+      throw new Error("Transaction reverted on-chain. Nothing was changed.");
+    }
+    return txHash;
+  };
+
+  return {
+    send,
     writeContractAsync,
     ensureArc,
     hash,
     isPending: isPending || receipt.isLoading,
-    isSuccess: receipt.isSuccess,
+    isSuccess: receipt.isSuccess && receipt.data?.status === "success",
+    isReverted: reverted,
     error: error || receipt.error,
     reset,
     receipt,
@@ -155,18 +207,20 @@ export function useCreateInvoice() {
     intervalDays: number;
   }) => {
     await tx.ensureArc();
-    return tx.writeContractAsync({
-      ...echoPayConfig,
-      functionName: "createInvoice",
-      args: [
-        params.description,
-        params.amount,
-        params.deadline,
-        params.splits,
-        params.recurring,
-        params.intervalDays,
-      ],
-    });
+    return tx.send(() =>
+      tx.writeContractAsync({
+        ...echoPayConfig,
+        functionName: "createInvoice",
+        args: [
+          params.description,
+          params.amount,
+          params.deadline,
+          params.splits,
+          params.recurring,
+          params.intervalDays,
+        ],
+      }),
+    );
   };
 
   return { createInvoice, ...tx };
@@ -177,12 +231,14 @@ export function usePayInvoice() {
 
   const payInvoice = async (id: bigint, amount: bigint) => {
     await tx.ensureArc();
-    return tx.writeContractAsync({
-      ...echoPayConfig,
-      functionName: "payInvoice",
-      args: [id],
-      value: amount,
-    });
+    return tx.send(() =>
+      tx.writeContractAsync({
+        ...echoPayConfig,
+        functionName: "payInvoice",
+        args: [id],
+        value: amount,
+      }),
+    );
   };
 
   return { payInvoice, ...tx };
@@ -193,11 +249,13 @@ export function useRaiseDispute() {
 
   const raiseDispute = async (id: bigint, reason: string) => {
     await tx.ensureArc();
-    return tx.writeContractAsync({
-      ...echoPayConfig,
-      functionName: "raiseDispute",
-      args: [id, reason],
-    });
+    return tx.send(() =>
+      tx.writeContractAsync({
+        ...echoPayConfig,
+        functionName: "raiseDispute",
+        args: [id, reason],
+      }),
+    );
   };
 
   return { raiseDispute, ...tx };
@@ -208,11 +266,13 @@ export function useResolveDispute() {
 
   const resolveDispute = async (id: bigint) => {
     await tx.ensureArc();
-    return tx.writeContractAsync({
-      ...echoPayConfig,
-      functionName: "resolveDispute",
-      args: [id],
-    });
+    return tx.send(() =>
+      tx.writeContractAsync({
+        ...echoPayConfig,
+        functionName: "resolveDispute",
+        args: [id],
+      }),
+    );
   };
 
   return { resolveDispute, ...tx };
@@ -223,11 +283,13 @@ export function useRenewInvoice() {
 
   const renewInvoice = async (parentId: bigint) => {
     await tx.ensureArc();
-    return tx.writeContractAsync({
-      ...echoPayConfig,
-      functionName: "renewInvoice",
-      args: [parentId],
-    });
+    return tx.send(() =>
+      tx.writeContractAsync({
+        ...echoPayConfig,
+        functionName: "renewInvoice",
+        args: [parentId],
+      }),
+    );
   };
 
   return { renewInvoice, ...tx };
@@ -238,11 +300,13 @@ export function useCancelRecurring() {
 
   const cancelRecurring = async (id: bigint) => {
     await tx.ensureArc();
-    return tx.writeContractAsync({
-      ...echoPayConfig,
-      functionName: "cancelRecurring",
-      args: [id],
-    });
+    return tx.send(() =>
+      tx.writeContractAsync({
+        ...echoPayConfig,
+        functionName: "cancelRecurring",
+        args: [id],
+      }),
+    );
   };
 
   return { cancelRecurring, ...tx };

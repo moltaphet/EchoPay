@@ -90,6 +90,7 @@ contract EchoPay {
     error AlreadyDisputed();
     error NotDisputed();
     error InvalidDisputeReason();
+    error AlreadyRenewed();
 
     /*//////////////////////////////////////////////////////////////
                                  EVENTS
@@ -135,6 +136,9 @@ contract EchoPay {
     uint256 public constant BPS_DENOMINATOR = 10_000;
     uint32 public constant MIN_INTERVAL_DAYS = 1;
     uint32 public constant MAX_INTERVAL_DAYS = 365;
+    /// @notice A payer must have contributed at least this share of the invoice to raise a dispute.
+    /// @dev Stops a stranger from freezing an invoice by paying 1 wei and then disputing.
+    uint256 public constant MIN_DISPUTE_SHARE_BPS = 1_000; // 10%
 
     uint256 private _nextId = 1;
 
@@ -142,6 +146,12 @@ contract EchoPay {
     mapping(uint256 => RecipientShare[]) private _splits;
     mapping(uint256 => string) private _disputeReasons;
     mapping(address => uint256[]) private _creatorInvoices;
+    /// @dev invoiceId => payer => cumulative amount that payer has paid.
+    mapping(uint256 => mapping(address => uint256)) private _paidBy;
+    /// @dev invoiceId => timestamp the open dispute was raised (0 if none).
+    mapping(uint256 => uint256) private _disputedAt;
+    /// @notice parentId => id of the invoice created when it was renewed (0 if not renewed).
+    mapping(uint256 => uint256) public renewedTo;
 
     /*//////////////////////////////////////////////////////////////
                           EXTERNAL WRITE OPS
@@ -208,6 +218,7 @@ contract EchoPay {
 
         inv.amountPaid += msg.value;
         inv.lastPayer = msg.sender;
+        _paidBy[id][msg.sender] += msg.value;
 
         bool fullyPaid = inv.amountPaid == inv.amount;
         if (fullyPaid) {
@@ -228,7 +239,9 @@ contract EchoPay {
 
     /**
      * @notice Flag an invoice as disputed (blocks further payments).
-     * @dev Creator or last payer may raise. Only one open dispute at a time.
+     * @dev Creator, or any payer who has contributed at least MIN_DISPUTE_SHARE_BPS of the
+     *      invoice amount, may raise. Only one open dispute at a time. While disputed the
+     *      deadline clock is frozen; resolveDispute extends the deadline by the frozen time.
      * @param id Invoice id.
      * @param reason Short reason (1–200 chars).
      */
@@ -241,9 +254,12 @@ contract EchoPay {
         uint256 reasonLen = bytes(reason).length;
         if (reasonLen == 0 || reasonLen > MAX_DISPUTE_REASON_LENGTH) revert InvalidDisputeReason();
 
-        if (msg.sender != inv.creator && msg.sender != inv.lastPayer) revert NotAuthorized();
+        if (msg.sender != inv.creator && !_canPayerDispute(id, inv.amount, msg.sender)) {
+            revert NotAuthorized();
+        }
 
         inv.disputed = true;
+        _disputedAt[id] = block.timestamp;
         _disputeReasons[id] = reason;
 
         emit DisputeRaised(id, msg.sender, reason);
@@ -262,6 +278,12 @@ contract EchoPay {
         inv.disputed = false;
         delete _disputeReasons[id];
 
+        // Give back the time the invoice spent frozen so a dispute can't run out the clock.
+        if (inv.deadline != 0) {
+            inv.deadline += block.timestamp - _disputedAt[id];
+        }
+        delete _disputedAt[id];
+
         emit DisputeResolved(id, msg.sender);
     }
 
@@ -277,10 +299,8 @@ contract EchoPay {
         if (!parent.recurring) revert NotRecurring();
         if (parent.cancelled) revert InvoiceCancelled();
         if (!parent.fullyPaid) revert NotAuthorized();
+        if (renewedTo[parentId] != 0) revert AlreadyRenewed();
         if (block.timestamp < parent.nextRenewalAt) revert RenewalNotReady();
-
-        // Prevent double-renew of the same parent instance.
-        parent.cancelled = true;
 
         RecipientShare[] memory splits = _splits[parentId];
         RecipientShare[] memory splitsCopy = new RecipientShare[](splits.length);
@@ -307,6 +327,9 @@ contract EchoPay {
             rootId
         );
 
+        // Prevent double-renew of the same parent instance (kept separate from `cancelled`).
+        renewedTo[parentId] = newId;
+
         emit InvoiceRenewed(parentId, newId, parent.creator);
     }
 
@@ -320,6 +343,7 @@ contract EchoPay {
         if (msg.sender != inv.creator) revert NotCreator();
         if (!inv.recurring) revert NotRecurring();
         if (inv.cancelled) revert InvoiceCancelled();
+        if (renewedTo[id] != 0) revert AlreadyRenewed();
 
         inv.cancelled = true;
         inv.nextRenewalAt = 0;
@@ -344,6 +368,18 @@ contract EchoPay {
     function getDisputeReason(uint256 id) external view returns (string memory reason) {
         if (_invoices[id].id == 0) revert InvoiceNotFound();
         reason = _disputeReasons[id];
+    }
+
+    /// @notice Total amount `payer` has paid toward invoice `id`.
+    function paidBy(uint256 id, address payer) external view returns (uint256) {
+        return _paidBy[id][payer];
+    }
+
+    /// @notice Whether `account` may currently raise a dispute on invoice `id`.
+    function canDispute(uint256 id, address account) external view returns (bool) {
+        Invoice storage inv = _invoices[id];
+        if (inv.id == 0 || inv.fullyPaid || inv.disputed) return false;
+        return account == inv.creator || _canPayerDispute(id, inv.amount, account);
     }
 
     function remainingAmount(uint256 id) external view returns (uint256 remaining) {
@@ -479,6 +515,15 @@ contract EchoPay {
         _creatorInvoices[creator].push(id);
 
         emit InvoiceCreated(id, creator, amount, description, deadline, recurring, intervalDays, parentId);
+    }
+
+    function _canPayerDispute(uint256 id, uint256 amount, address account)
+        internal
+        view
+        returns (bool)
+    {
+        uint256 paid = _paidBy[id][account];
+        return paid != 0 && paid * BPS_DENOMINATOR >= amount * MIN_DISPUTE_SHARE_BPS;
     }
 
     function _validateDescription(string calldata description) internal pure {

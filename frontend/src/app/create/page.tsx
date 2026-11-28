@@ -111,7 +111,7 @@ export default function CreatePage() {
         recurring,
         intervalDays: recurring ? intervalNum : 0,
       });
-      toast.success("Invoice submitted — confirming…");
+      toast.success("Invoice confirmed on Arc");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Transaction failed";
       if (!/user rejected|denied/i.test(msg)) toast.error(msg.slice(0, 160));

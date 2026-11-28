@@ -37,6 +37,7 @@ import {
   useRenewInvoice,
   useCancelRecurring,
   useContractReady,
+  useInvoiceGuards,
 } from "@/hooks/use-echo-contract";
 import { formatUnits } from "viem";
 import {
@@ -72,6 +73,7 @@ export default function PayPage({ params }: { params: { id: string } }) {
   const { invoice, isLoading, isError, refetch } = useInvoice(id);
   const { splits, refetch: refetchSplits } = useSplits(id);
   const { reason: disputeReason, refetch: refetchDispute } = useDisputeReason(id);
+  const guards = useInvoiceGuards(id, address);
   const { payInvoice, isPending: paying, isSuccess: paidOk, hash: payHash } =
     usePayInvoice();
   const { raiseDispute, isPending: disputing } = useRaiseDispute();
@@ -94,14 +96,19 @@ export default function PayPage({ params }: { params: { id: string } }) {
       void refetch();
       void refetchSplits();
       void refetchDispute();
+      guards.refetch();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paidOk, renewed, refetch, refetchSplits, refetchDispute]);
 
+  // Prefill with the remaining balance only when that balance actually changes,
+  // so a background refetch doesn't wipe a partial amount the user typed.
+  const remainingKey = invoice ? remainingOf(invoice).toString() : "";
   useEffect(() => {
-    if (!invoice) return;
-    const rem = remainingOf(invoice);
+    if (!remainingKey) return;
+    const rem = BigInt(remainingKey);
     if (rem > 0n) setPayAmount(formatUnits(rem, USDC_DECIMALS));
-  }, [invoice]);
+  }, [remainingKey]);
 
   const payWei = useMemo(() => parseUsdcInput(payAmount), [payAmount]);
 
@@ -149,19 +156,25 @@ export default function PayPage({ params }: { params: { id: string } }) {
     payWei > 0n &&
     payWei <= remaining;
 
+  // Ask the contract who may dispute (creator, or a payer with >= 10% paid).
+  // Falls back to the legacy rule if the deployed contract predates `canDispute`.
   const canDispute =
     isConnected &&
     !invoice.fullyPaid &&
     !invoice.disputed &&
-    (isCreator ||
-      (invoice.lastPayer !== "0x0000000000000000000000000000000000000000" &&
-        address?.toLowerCase() === invoice.lastPayer.toLowerCase()));
+    (guards.canDispute ??
+      (isCreator ||
+        (invoice.lastPayer !== "0x0000000000000000000000000000000000000000" &&
+          address?.toLowerCase() === invoice.lastPayer.toLowerCase())));
+
+  const alreadyRenewed = guards.renewedTo !== undefined && guards.renewedTo > 0n;
 
   const canRenew =
     isCreator &&
     invoice.recurring &&
     invoice.fullyPaid &&
     !invoice.cancelled &&
+    !alreadyRenewed &&
     Number(invoice.nextRenewalAt) > 0 &&
     Date.now() / 1000 >= Number(invoice.nextRenewalAt);
 
@@ -286,7 +299,7 @@ export default function PayPage({ params }: { params: { id: string } }) {
               {invoice.fullyPaid && (
                 <Detail label="Settled at" value={formatTimestamp(invoice.paidAt)} />
               )}
-              {invoice.recurring && invoice.nextRenewalAt > 0n && !invoice.cancelled && (
+              {invoice.recurring && invoice.nextRenewalAt > 0n && !invoice.cancelled && !alreadyRenewed && (
                 <Detail
                   label="Renew after"
                   value={formatTimestamp(invoice.nextRenewalAt)}
@@ -419,6 +432,7 @@ export default function PayPage({ params }: { params: { id: string } }) {
                       toast.success("Dispute resolved");
                       void refetch();
                       void refetchDispute();
+                      guards.refetch();
                     } catch (e) {
                       toast.error(e instanceof Error ? e.message.slice(0, 120) : "Failed");
                     }
@@ -444,7 +458,7 @@ export default function PayPage({ params }: { params: { id: string } }) {
                   Renew period
                 </Button>
               )}
-              {isCreator && invoice.recurring && !invoice.cancelled && (
+              {isCreator && invoice.recurring && !invoice.cancelled && !alreadyRenewed && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -485,6 +499,7 @@ export default function PayPage({ params }: { params: { id: string } }) {
                       setShowDispute(false);
                       void refetch();
                       void refetchDispute();
+                      guards.refetch();
                     } catch (e) {
                       toast.error(e instanceof Error ? e.message.slice(0, 120) : "Failed");
                     }

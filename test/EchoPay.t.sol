@@ -245,7 +245,8 @@ contract EchoPayTest is Test {
         assertEq(child.parentId, id);
         assertTrue(child.recurring);
         assertFalse(child.fullyPaid);
-        assertTrue(echo.getInvoice(id).cancelled); // parent locked against double renew
+        assertFalse(echo.getInvoice(id).cancelled); // renewal is not a cancellation
+        assertEq(echo.renewedTo(id), newId); // parent locked against double renew
     }
 
     function test_cancelRecurring() public {
