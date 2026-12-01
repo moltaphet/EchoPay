@@ -158,14 +158,14 @@ forge script script/Deploy.s.sol:DeployEchoPay \
 
 The script also accepts `PRIVATE_KEY` from the environment, but the keystore keeps the key out of plain-text files and shell history.
 
-> **Note:** v2 is a breaking upgrade from v1 (escrow replaces direct payouts). Redeploy and update the frontend address.
+> **Note:** v2 is a breaking upgrade from v1 (escrow replaces direct payouts). The live v2 contract on Arc Testnet is [`0x0BD31046F744314C23EAAcdC18ad641AC40C803a`](https://testnet.arcscan.app/address/0x0BD31046F744314C23EAAcdC18ad641AC40C803a).
 
 ### Frontend
 
 ```bash
 cd frontend
 cp .env.local.example .env.local
-# set NEXT_PUBLIC_ECHOPAY_ADDRESS to your deployed v2 address
+# change NEXT_PUBLIC_ECHOPAY_ADDRESS only if you deployed your own v2 contract
 
 npm install
 npm run dev
@@ -180,7 +180,7 @@ Open http://localhost:3000
 **`frontend/.env.local`**
 
 ```env
-NEXT_PUBLIC_ECHOPAY_ADDRESS=0x...
+NEXT_PUBLIC_ECHOPAY_ADDRESS=0x0BD31046F744314C23EAAcdC18ad641AC40C803a
 NEXT_PUBLIC_ARC_RPC_URL=https://rpc.testnet.arc.io
 ```
 
