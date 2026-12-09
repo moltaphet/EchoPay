@@ -13,7 +13,7 @@ fs_permissions = [{ access = "read", path = "./" }]
 arc_testnet = "${ARC_RPC_URL}"
 
 [etherscan]
-arc_testnet = { key = "${ARCSCAN_API_KEY}", url = "https://testnet.arcscan.app/api" }
+arc_testnet = { key = "${ARCSCAN_API_KEY}", url = "https://explorer.testnet.arc.io/api" }
 
 [fmt]
 line_length = 100

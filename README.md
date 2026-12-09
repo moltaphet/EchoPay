@@ -57,7 +57,7 @@ Open ──(paid in full)──► Funded ──(majority payer approves, or rev
 | Chain ID | `5042002` |
 | RPC | `https://rpc.testnet.arc.io` |
 | Currency | USDC (native, **18 decimals**) |
-| Explorer | https://testnet.arcscan.app |
+| Explorer | https://explorer.testnet.arc.io |
 | Faucet | https://faucet.circle.com |
 
 ---
@@ -154,11 +154,16 @@ forge script script/Deploy.s.sol:DeployEchoPay \
   --rpc-url https://rpc.testnet.arc.io \
   --account arc-deployer \
   --broadcast
+
+# Verify the source on the Arc explorer (Blockscout, no API key needed)
+forge verify-contract <address> src/EchoPay.sol:EchoPay \
+  --chain 5042002 --verifier blockscout \
+  --verifier-url https://explorer.testnet.arc.io/api/
 ```
 
 The script also accepts `PRIVATE_KEY` from the environment, but the keystore keeps the key out of plain-text files and shell history.
 
-> **Note:** v2 is a breaking upgrade from v1 (escrow replaces direct payouts). The live v2 contract on Arc Testnet is [`0x0BD31046F744314C23EAAcdC18ad641AC40C803a`](https://testnet.arcscan.app/address/0x0BD31046F744314C23EAAcdC18ad641AC40C803a).
+> **Note:** v2 is a breaking upgrade from v1 (escrow replaces direct payouts). The live v2 contract on Arc Testnet is [`0x0BD31046F744314C23EAAcdC18ad641AC40C803a`](https://explorer.testnet.arc.io/address/0x0BD31046F744314C23EAAcdC18ad641AC40C803a).
 
 ### Frontend
 

@@ -5,7 +5,7 @@ import { echoPayAbi } from "./abi";
 export const ARC_RPC_URL =
   process.env.NEXT_PUBLIC_ARC_RPC_URL?.trim() || "https://rpc.testnet.arc.io";
 
-export const ARC_EXPLORER_URL = "https://testnet.arcscan.app";
+export const ARC_EXPLORER_URL = "https://explorer.testnet.arc.io";
 export const ARC_FAUCET_URL = "https://faucet.circle.com";
 
 /**
